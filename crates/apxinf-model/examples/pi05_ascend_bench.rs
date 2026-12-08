@@ -49,9 +49,26 @@ fn main() -> AnyResult<()> {
     let usage = "usage: pi05_ascend_bench <checkpoint> [--token-count T] [--iterations N] \
                  [--warmup N] [--image-input nhwc|patches] [--images-u8 <raw>] \
                  [--token-ids-u32le <raw>] [--noise-bf16-u16le <raw>] \
-                 [--dump-actions-f32 <raw>]";
+                 [--dump-actions-f32 <raw>] [--device N] \
+                 [--reference-actions-f32 <raw>] [--max-rel-l2 R] [--max-abs-error A]";
     let checkpoint = args.get(1).filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let token_count: usize = flag("--token-count").map_or(Ok(10), |v| v.parse())?;
+    let device: usize = flag("--device").map_or(Ok(0), |v| v.parse())?;
+    let reference = flag("--reference-actions-f32");
+    let max_rel_l2 = flag("--max-rel-l2").map(|v| v.parse::<f64>()).transpose()?;
+    let max_abs_error = flag("--max-abs-error")
+        .map(|v| v.parse::<f64>())
+        .transpose()?;
+    if reference.is_some() && (max_rel_l2.is_none() || max_abs_error.is_none()) {
+        return Err("reference validation requires --max-rel-l2 and --max-abs-error".into());
+    }
+    if [max_rel_l2, max_abs_error]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_finite() || v < 0.0)
+    {
+        return Err("action error limits must be finite and nonnegative".into());
+    }
     let iterations: usize = flag("--iterations").map_or(Ok(30), |v| v.parse())?;
     if iterations == 0 {
         return Err("--iterations must be positive".into());
@@ -78,7 +95,7 @@ fn main() -> AnyResult<()> {
         ..LoadOptions::default()
     };
     let started = Instant::now();
-    let loaded = AutoModel::load_model(Device::Npu(0), source, &options)?;
+    let loaded = AutoModel::load_model(Device::Npu(device), source, &options)?;
     let load_seconds = started.elapsed().as_secs_f64();
     let vla = loaded.vla()?;
     let contract = vla.contract();
@@ -162,10 +179,47 @@ fn main() -> AnyResult<()> {
         eprintln!("[apxinf] wrote {} actions to {path}", actions.len());
     }
 
+    let validation = reference
+        .map(|path| -> AnyResult<_> {
+            let bytes = std::fs::read(path)?;
+            if bytes.len() != std::mem::size_of_val(actions.as_slice()) {
+                return Err("reference action count differs from benchmark output".into());
+            }
+            let mut squared_error = 0.0;
+            let mut squared_reference = 0.0;
+            let mut max_abs: f64 = 0.0;
+            for (actual, bytes) in actions.iter().zip(bytes.chunks_exact(4)) {
+                let expected = f64::from(f32::from_le_bytes(bytes.try_into()?));
+                let actual = f64::from(*actual);
+                if !expected.is_finite() || !actual.is_finite() {
+                    return Ok(serde_json::json!({"correct": false, "finite": false}));
+                }
+                let error = actual - expected;
+                squared_error += error * error;
+                squared_reference += expected * expected;
+                max_abs = max_abs.max(error.abs());
+            }
+            let rel_l2 = if squared_reference > 0.0 {
+                Some((squared_error / squared_reference).sqrt())
+            } else if squared_error == 0.0 {
+                Some(0.0)
+            } else {
+                None
+            };
+            let correct = rel_l2.is_some_and(|error| error <= max_rel_l2.unwrap())
+                && max_abs <= max_abs_error.unwrap();
+            Ok(serde_json::json!({
+                "correct": correct, "finite": true, "rel_l2": rel_l2, "max_abs": max_abs,
+            }))
+        })
+        .transpose()?;
+
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "device": "Ascend NPU:0",
+            "device": format!("Ascend NPU:{device}"),
+            "runtime": "apxinf_native",
+            "validation": validation,
             "model_variant": vla.model_variant(),
             "execution": vla.execution_mode(),
             "initial_prepared_execution": prepared_mode,
@@ -178,7 +232,11 @@ fn main() -> AnyResult<()> {
             "load_seconds": load_seconds,
             "first_run_ms": first_ms,
             "warm_run_ms": warm_ms,
+            "warmup": warmup,
             "iterations": iterations,
+            // Raw per-iteration host span, in order. A paired measurement
+            // adapter consumes these; percentiles alone cannot be re-audited.
+            "latencies_ms": &samples,
             "latency_ms": {
                 "mean": mean,
                 "p50": percentile(&sorted, 50.0),
