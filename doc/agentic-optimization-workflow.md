@@ -1,269 +1,157 @@
-# Agentic Optimization Framework
+# End-to-end model optimization experiment
 
-Status: Draft
+## Start from chat
 
-Follow [Development artifacts](../AGENTS.md#development-artifacts) for
-task-specific output. Keep intermediate representations, experimental code,
-search notes, profiles, and evaluation results under
-`<project-root>/devlocal/<feat-name>/`. Curate reusable findings before
-promoting them into maintained code or documentation.
+Open this checkout in Codex, Claude Code or DeepSeek Harness (DSH) on the
+execution machine. The project ships the `model-opt-loop` skill in
+`.agents/skills` for Codex and DSH and in `.claude/skills` for Claude Code.
+Start a project session and describe the experiment, for example:
 
-This document describes the higher-level optimization loop you are building for
-turning a user-provided PyTorch model into optimized Rust/C++ implementation
-work. It is intentionally broader than the current porting workflow docs.
+> 在 950B 上持续优化 PI0.5 BF16，把固定 workload 的端到端 p50 降到 30 ms。
 
-The core idea is:
+The skill recovers benchmark details from repo docs and local lab settings.
+For the example, supply the actual 950B device, fixture, checkpoint and
+correctness verifier on that machine. Once the chat returns an experiment ID,
+ask for its progress, give it the answer to a blocker, or ask it to stop.
+The controller runs after the initiating chat tool returns. Status queries
+show recent agent and tool activity, the latest measured version, and the
+paths to the event stream. Stop finishes the active round and prevents
+further rounds. Run `start` with the same ID to resume a stopped experiment.
 
-> Do not let an agent blindly optimize a full PyTorch model end to end.
-> Instead, lower the model into a structured intermediate form, search for
-> optimization opportunities at multiple granularities, evaluate against real
-> execution, and accumulate reusable knowledge for future tasks.
+The chat uses these commands from the repo root:
 
-```text
-User PyTorch model
-        |
-        v
-Hierarchical lowering
-        |
-        v
-Stage-level internal form
-        |
-        v
-Multi-granularity search
-        |
-        v
-Candidate generation
-        |
-        v
-Static + execution evaluation
-        |
-        v
-Feedback and knowledge accumulation
-        |
-        v
-Better future optimization
+```sh
+python3 scripts/model_opt.py start trial --config devlocal/trial/request.json
+python3 scripts/model_opt.py status trial
+python3 scripts/model_opt.py answer trial 'The fixed input is at /srv/workloads/test-case'
+python3 scripts/model_opt.py stop trial
+python3 scripts/model_opt.py list
 ```
 
-## 1. Input to Optimization Space
+## Check a fresh checkout
 
-The process starts from a user model, usually a PyTorch reference model.
+Run this from the repository root with your selected CLI already on PATH.
+Set `harness` to `codex`, `claude`, or `dsh`.
 
-The first step is hierarchical lowering:
-
-- identify the model variant, checkpoint, dtype, hardware target, and public
-  API;
-- freeze the reference implementation and capture representative inputs and
-  outputs;
-- lower the model into a structured internal representation that exposes
-  semantic execution stages.
-
-This stage-level representation is not a node-by-node translation of the
-PyTorch graph. Its purpose is to make the model analyzable and optimizable.
-
-## 2. Multi-Granularity Search
-
-Once the model has been lowered, the optimization system searches at multiple
-levels.
-
-### Inter-stage optimization
-
-This covers structure between stages:
-
-- scheduling between stage boundaries;
-- memory reuse and buffer lifetime;
-- producer/consumer layout transitions;
-- pipeline opportunities;
-- data movement across model components.
-
-### Intra-stage optimization
-
-This covers optimization within a stage:
-
-- operator selection;
-- kernel selection;
-- layout choices;
-- fusion choices;
-- tiling and dispatch;
-- precision selection.
-
-The search space is therefore not a single global space. It is a set of nested
-spaces with different scopes and different optimization levers.
-
-```text
-Stage-level internal form
-        |
-        +-------------------------------+
-        |                               |
-        v                               v
-Inter-stage search               Intra-stage search
-        |                               |
-        |                               +---------------------------+
-        |                               |                           |
-        v                               v                           v
-Scheduling / layout /         Operator / kernel / fusion /   Precision / tiling /
-buffer reuse / pipeline       dispatch / local layout        local memory choice
+```sh
+mkdir -p devlocal/workflow-check
+cat > devlocal/workflow-check/request.json <<'EOF'
+{"objective":"Check the workflow installation","harness":"codex"}
+EOF
+python3 scripts/model_opt_loop.py workflow-check --prepare-only \
+  --config devlocal/workflow-check/request.json
 ```
 
-## 3. Candidate Generation
+You should see the harness version and a `Prepared` path. This checks the
+source snapshot and CLI without using an accelerator, checkpoint, or model API.
+Use a different experiment name for your first optimization run.
 
-The agent does not directly "write the final code" from the user request.
-Instead, it generates candidates in the optimization space.
+## Configure the workload
 
-Examples:
+Select `"harness": "codex"`, `"claude"`, or `"dsh"` in the request JSON. An
+optional `executable` selects a different executable path on the execution
+machine. Set up the selected CLI so it can run noninteractively with the
+configured credentials and tool permissions. DSH uses the headless profile
+(`--json` and `--add-dir` support required). Its default profile reads API
+credentials from the launch environment or DSH dotenv files. If the key is
+available only in the DSH GUI, configure the headless profile as described
+in the [DSH headless guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.md#credentials).
 
-- a different operator composition;
-- a different kernel path;
-- a different memory layout;
-- a different fusion boundary;
-- a different precision path;
-- a different scheduling strategy.
+For a numeric upper bound, add an `acceptance` object to the request:
 
-The candidate can be Rust, C++, CUDA, or a combination, but it must remain
-connected to the lowered semantics.
-
-## 4. Evaluation
-
-Every candidate must be evaluated against the physical world.
-
-Evaluation has at least two parts:
-
-- static validation: shapes, dependencies, correctness, buildability, numerical
-  equivalence, and interface consistency;
-- execution validation: runtime behavior, latency, throughput, memory, and
-  target-hardware performance.
-
-Roofline analysis belongs here as an analysis tool. It helps classify whether a
-hotspot is likely memory-bound, compute-bound, or fusion-sensitive.
-
-```text
-Candidate
-   |
-   +--> static validation
-   |       - shapes
-   |       - dependencies
-   |       - buildability
-   |       - numerical equivalence
-   |
-   +--> execution validation
-           - latency
-           - throughput
-           - memory
-           - target-hardware behavior
-           - roofline positioning
+```json
+{
+  "objective": "Reduce fixed-workload PI0.5 BF16 end-to-end p50 to at most 30 ms.",
+  "context": "Use the assigned 950B and the benchmark, inputs and correctness reference documented for this device.",
+  "harness": "codex",
+  "acceptance": {
+    "argv": ["/srv/workloads/pi05-950b/verify"],
+    "metric": "latency_ms.p50",
+    "correctness": "validation.correct",
+    "max": 30
+  }
+}
 ```
 
-## 5. Feedback Loop
+Replace the example verifier path with the workload's existing command and
+arguments. It runs in the candidate checkout and writes one JSON object to
+stdout. After the agent returns `done`, the runner executes this command and
+checks the numeric metric and boolean correctness. A failed measurement
+returns to the loop. The verifier's output and the runner's result are stored
+with the round. Keep credentials in harness configuration.
 
-The key difference from a one-shot autotuner is the feedback loop.
+## Foreground CLI
 
-Evaluation results are not just final scores. They become feedback for the next
-search iteration.
+From the repository root on the execution device, run:
 
-If a candidate fails, the system should learn:
-
-- which assumption was wrong;
-- which semantic boundary was missed;
-- which operator gap remains;
-- which layout or precision choice was incorrect;
-- which kernel path was too slow or unsupported.
-
-If a candidate succeeds, the system should retain:
-
-- the transformation pattern;
-- the operator mapping;
-- the hardware constraint;
-- the performance evidence;
-- the validation recipe.
-
-## 6. Knowledge Accumulation and Self-Evolution
-
-The framework is meant to improve across iterations and across tasks.
-
-There are two forms of accumulation:
-
-- task-internal iteration: repeatedly improve the same model port or the same
-  hotspot;
-- cross-task reuse: transfer successful patterns to later models or later
-  hardware targets.
-
-This is the main difference between a normal coding agent and an optimization
-agent. The system should not just produce code. It should accumulate reusable
-optimization knowledge.
-
-```text
-Task A
-  |
-  v
-Search -> Evaluate -> Record useful pattern
-  |
-  v
-Knowledge base
-  |
-  v
-Task B
-  |
-  v
-Reuse pattern -> Faster/better search
+```sh
+python3 scripts/model_opt_loop.py trial
 ```
 
-## 7. Relationship to Existing ApxInf Docs
+On first launch the runner asks for the goal, workload and correctness criteria.
+Use the actual paths on the execution device for any required resources.
+A second invocation resumes this experiment. Use a
+new name for an independent run. `--workspace PATH` selects a different model
+checkout. The optimization strategy is up to the agent.
 
-This framework is conceptually broader than the existing ApxInf porting docs.
+## Watch an experiment
 
-Relevant current documents:
+Run `python3 scripts/model_opt_loop.py trial` to watch the full experiment.
+The launch terminal displays the objective, round number, agent messages,
+shell commands, exit codes, output previews, file changes reported by Codex
+and token counts as the CLI emits events. A command's output is shown when its
+completion event arrives. Each `continue` starts the next round automatically.
+Use `--rounds 1` for single-step debugging.
 
-- `doc/porting-workflow.md` defines the evidence-driven model port process;
-- `doc/adding-a-new-model.md` defines model-layer ownership and boundaries;
-- `doc/model-layer-architecture.md` defines what belongs in the model layer
-  versus the backend;
-- `doc/adding-new-kernels.md` defines the backend gap analysis and validation
-  path;
-- `scripts/roofline_analysis.py` is a standalone roofline analysis tool.
+On the execution host, each round's `prompt.txt` contains the exact input,
+`events.jsonl` contains the raw event stream, and `record.json` contains
+the decision and measurements. To follow round 1 in another terminal
+from the same checkout, run:
 
-Those documents describe the mechanics. This document describes the higher-level
-optimization loop that sits above them.
-
-## 8. Practical Interpretation
-
-In practice, the pipeline is:
-
-1. accept user model and target constraints;
-2. lower the model into a stage-oriented internal form;
-3. identify inter-stage and intra-stage optimization candidates;
-4. generate one or more implementation candidates;
-5. validate correctness and measure performance;
-6. feed the result back into the search policy and knowledge base;
-7. reuse the learned pattern on future tasks.
-
-If the pipeline is working well, the system becomes better at:
-
-- finding the right abstraction boundary;
-- choosing the right kernel or composition path;
-- using roofline-style analysis to prioritize hotspots;
-- reusing previous optimization experience without starting from zero.
-
-```text
-              +-----------------------------+
-              |  Knowledge accumulation     |
-              |  and self-evolution         |
-              +--------------+--------------+
-                             ^
-                             |
-                             |
-User model -> Lowering -> Search -> Evaluation
-                             |
-                             v
-                      Feedback to search
+```sh
+tail -n +1 -F devlocal/trial/isolated/rounds/round-0001/events.jsonl
 ```
 
-## 9. Non-Goals
+## Device setup
 
-This document is not:
+The launcher uses Python 3.8+, Git, and a working agent CLI on a POSIX host.
+It defaults to Codex and uses the selected CLI's existing provider,
+credentials, and sandbox settings. The CLI needs access to
+the target device and dependencies, plus write access to the source snapshot
+and round results. `--prepare-only` creates the snapshot and checks the CLI
+version without starting a model call.
 
-- a replacement for the existing porting workflow;
-- a specification of a universal compiler IR;
-- a claim that all optimizations can be fully automated;
-- a description of any single model family.
+For unattended setup, pass `--config /path/to/settings.json` on the first call.
+Subsequent invocations reuse the saved settings. A minimal example is:
 
-It is a framework for organizing optimization work so that agents can improve
-through structured search and feedback rather than ad hoc trial and error.
+```json
+{
+  "objective": "Reduce warmed host-request latency relative to the launch revision. Confirm the improvement on a repeat and pass the model's reference test.",
+  "context": "Use the benchmark and correctness test in the source checkout, with the fixed inputs at /srv/workloads/test-case."
+}
+```
+
+`executable` optionally selects the executable by name or path. Provision any
+checkpoint, SDK, or device access before launch. For an older experiment that
+used mount aliases, supply the actual paths with `--answer` when resuming.
+If a round reports a missing fact, the operator sees its question. Answer with
+`python3 scripts/model_opt_loop.py trial --answer '...'`.
+
+## What a round can see
+
+Each round starts in the experiment's Git snapshot. The starting snapshot
+contains tracked working-tree files and local edits in a single Git commit.
+Use the optional `exclude` list of repository-relative globs to omit tracked
+files. For filesystem isolation from old experiments, run the loop on a
+dedicated device or in a VM that only has the files needed for the experiment.
+The source snapshot provides a reproducible starting point. Files elsewhere on
+the execution host are accessible according to the selected harness's sandbox.
+
+The controller records one candidate per harness session and stores each result in
+`devlocal/<name>/isolated/rounds/round-NNNN/record.json` on the host. Each record
+contains the reported versions, measurements, correctness and handoff, elapsed
+wall time, the harness name, and token counters reported by that harness.
+Codex includes cached tokens in its input count. Claude Code reports cache
+reads and writes separately. DSH retains its native usage keys. Missing usage
+is recorded as null.
+`--rounds N` limits new attempts in this invocation.

@@ -37,7 +37,10 @@ configs/tuning/**/*.recipe
 crates/.gemm-pilot-link.lock
 target-gemm-pilot/
 target-p92i/
-.claude/
+/.claude/*
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/model-opt-loop/
 
 /configs/tuning/**/*.recipe
 /configs/tuning/**/*.recipe.*.tmp
