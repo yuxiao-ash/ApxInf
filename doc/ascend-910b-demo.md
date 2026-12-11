@@ -1,5 +1,9 @@
 # Ascend 910B integration demo
 
+This page records the historical optimized demo. Its build instructions apply
+to the demo revision. See the [910B baseline](pi05-ascend-910b.md) for this
+branch’s experiment setup.
+
 This branch is based on yuxiao-ash/ApxInf main at
 `d4b08bf44c8370b5903512fd20861077c85294bd`. It integrates the ApxInf 910B
 work through an opt-in `ascend-910b-fusions` feature. Ordinary `ascend` retains

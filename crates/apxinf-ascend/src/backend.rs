@@ -462,8 +462,8 @@ impl Backend for AscendBackend {
         let acl_out = AclTensor::from_device(out_ptr, &out_shape, dtype);
 
         // Wrap K/V in TensorList (single element each)
-        let k_list = AclTensorList::new(&[acl_k.raw()]);
-        let v_list = AclTensorList::new(&[acl_v.raw()]);
+        let k_list = AclTensorList::new([acl_k]).map_err(Error::Other)?;
+        let v_list = AclTensorList::new([acl_v]).map_err(Error::Other)?;
 
         // actualSeqLengths: [kv_len]
         let seq_lengths = AclIntArray::new(&[kv_len as i64]);

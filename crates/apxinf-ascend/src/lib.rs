@@ -1,7 +1,7 @@
 //! Huawei Ascend NPU backend for APXInf.
 //!
 //! This crate implements `apxinf_core::Backend` for Huawei Ascend NPUs
-//! on multiple Ascend NPU families through the CANN ACL Runtime and aclnn operator
+//! (950PR / 910B / 310B) through the CANN ACL Runtime and aclnn operator
 //! library.
 //!
 //! # Architecture

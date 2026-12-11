@@ -101,10 +101,6 @@ impl Pi05CalibrationObserver {
             if let Some(attention_output) = &names.attention_output {
                 insert(&layer.output.weight, attention_output.clone())?;
                 insert(
-                    &layer.gate_up.weight,
-                    names.mlp_norm.clone().expect("language tail site"),
-                )?;
-                insert(
                     &layer.down.weight,
                     names.mlp_activation.clone().expect("language tail site"),
                 )?;
@@ -140,6 +136,11 @@ impl Pi05CalibrationObserver {
             )?;
         }
         insert(&weights.action_out.weight, "action.final_norm".into())?;
+        for (layer, names) in weights.language_layers.iter().zip(plan.language_layers()) {
+            if let Some(name) = &names.mlp_norm {
+                sites.insert(layer.gate_up.storage_ptr()?, name.clone());
+            }
+        }
 
         Ok(Self {
             backend,

@@ -94,6 +94,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "apxinf-ascend"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-cpu",
+ "bytemuck",
+ "half",
+]
+
+[[package]]
 name = "apxinf-audio-serving"
 version = "0.1.0"
 dependencies = [
@@ -110,16 +120,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "apxinf-ascend"
-version = "0.1.0"
-dependencies = [
- "apxinf-core",
- "apxinf-cpu",
- "bytemuck",
- "half",
 ]
 
 [[package]]

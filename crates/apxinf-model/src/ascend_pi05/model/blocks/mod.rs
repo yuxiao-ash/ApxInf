@@ -1,11 +1,6 @@
-//! PI0.5 Ascend semantic backbones and layers (BF16 residuals and selective INT8).
+//! PI0.5 Ascend semantic backbones and layers (BF16 only).
 
-#[cfg(feature = "ascend-910b-fusions")]
 pub(super) mod bf16;
-#[cfg(not(feature = "ascend-910b-fusions"))]
-#[path = "bf16_cann.rs"]
-pub(super) mod bf16;
-mod int8_dynamic;
 
 pub(super) use bf16::backbone::Bf16Blocks;
 pub use bf16::backbone::Bf16PrefixKvCache;
@@ -13,19 +8,11 @@ pub use bf16::backbone::Bf16PrefixKvCache;
 use crate::ascend_pi05::{backend, backend::DeviceBuffer, Pi05Config};
 use apxinf_core::{Result, Tensor};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(in crate::ascend_pi05) struct L3Policies {
     pub gemm: backend::ops::GemmPolicy,
     pub attention: backend::ops::AttentionPolicy,
-}
-
-impl Default for L3Policies {
-    fn default() -> Self {
-        let mut gemm = backend::ops::GemmPolicy::default();
-        #[cfg(not(feature = "ascend-910b-fusions"))]
-        { gemm.impl_preference = backend::ops::GemmImpl::AclnnFusedMatmul; }
-        Self { gemm, attention: backend::ops::AttentionPolicy::default() }
-    }
+    pub mqa_910b: Option<backend::ops::attention::Bf16Mqa910b>,
 }
 
 impl L3Policies {

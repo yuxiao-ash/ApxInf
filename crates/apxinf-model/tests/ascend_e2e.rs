@@ -35,10 +35,7 @@ fn ascend_synthetic_e2e_inference() {
     let load_start = std::time::Instant::now();
     let loaded = AutoModel::load_model(Device::Npu(0), &tmp, &options)
         .expect("load_model should succeed with synthetic weights");
-    eprintln!(
-        "[test] Model loaded successfully in {:.3}s",
-        load_start.elapsed().as_secs_f64()
-    );
+    eprintln!("[test] Model loaded successfully in {:.3}s", load_start.elapsed().as_secs_f64());
 
     let vla = loaded.vla().expect("loaded model should be VLA");
     let contract = vla.contract();
@@ -75,11 +72,7 @@ fn ascend_synthetic_e2e_inference() {
     let actions = vla
         .infer_host_f32(&request)
         .expect("inference should produce actions");
-    eprintln!(
-        "[test] Inference completed in {:.3}s, {} action values",
-        infer_start.elapsed().as_secs_f64(),
-        actions.len()
-    );
+    eprintln!("[test] Inference completed in {:.3}s, {} action values", infer_start.elapsed().as_secs_f64(), actions.len());
 
     // Verify output
     let [horizon, action_dim] = vla.action_shape();
@@ -91,7 +84,10 @@ fn ascend_synthetic_e2e_inference() {
     );
 
     // Check all values are finite
-    let non_finite = actions.iter().filter(|x| !x.is_finite()).count();
+    let non_finite = actions
+        .iter()
+        .filter(|x| !x.is_finite())
+        .count();
     assert_eq!(non_finite, 0, "all action values should be finite");
 
     // Check not all zeros (synthetic weights are random, so output should be non-trivial)
@@ -149,10 +145,7 @@ fn real_weights_e2e_inference() {
     let load_start = std::time::Instant::now();
     let loaded = AutoModel::load_model(device, &checkpoint, &options)
         .expect("load_model should succeed with real weights");
-    eprintln!(
-        "[test] Model loaded successfully in {:.3}s",
-        load_start.elapsed().as_secs_f64()
-    );
+    eprintln!("[test] Model loaded successfully in {:.3}s", load_start.elapsed().as_secs_f64());
 
     let vla = loaded.vla().expect("loaded model should be VLA");
     let contract = vla.contract();
@@ -190,11 +183,7 @@ fn real_weights_e2e_inference() {
     let actions = vla
         .infer_host_f32(&request)
         .expect("inference should produce actions");
-    eprintln!(
-        "[test] Inference completed in {:.3}s, {} action values",
-        infer_start.elapsed().as_secs_f64(),
-        actions.len()
-    );
+    eprintln!("[test] Inference completed in {:.3}s, {} action values", infer_start.elapsed().as_secs_f64(), actions.len());
 
     // Verify output
     let [horizon, action_dim] = vla.action_shape();
@@ -206,7 +195,10 @@ fn real_weights_e2e_inference() {
     );
 
     // Check all values are finite
-    let non_finite = actions.iter().filter(|x| !x.is_finite()).count();
+    let non_finite = actions
+        .iter()
+        .filter(|x| !x.is_finite())
+        .count();
     assert_eq!(non_finite, 0, "all action values should be finite");
 
     // Print full output for cross-device comparison
@@ -220,17 +212,10 @@ fn real_weights_e2e_inference() {
     let std = var.sqrt();
     eprintln!(
         "[test] STATS: len={} min={:.6} max={:.6} mean={:.6} std={:.6}",
-        actions.len(),
-        min,
-        max,
-        mean,
-        std
+        actions.len(), min, max, mean, std
     );
     eprintln!("[test] FIRST_10: {:?}", &actions[..actions.len().min(10)]);
-    eprintln!(
-        "[test] LAST_10: {:?}",
-        &actions[actions.len().saturating_sub(10)..]
-    );
+    eprintln!("[test] LAST_10: {:?}", &actions[actions.len().saturating_sub(10)..]);
 }
 
 /// Benchmark: 10 consecutive inferences to measure steady-state latency.
@@ -261,12 +246,9 @@ fn real_weights_benchmark_10() {
 
     eprintln!("[bench] Loading real PI0.5 weights from {weights_path}...");
     let load_start = std::time::Instant::now();
-    let loaded =
-        AutoModel::load_model(device, &checkpoint, &options).expect("load_model should succeed");
-    eprintln!(
-        "[bench] Model loaded in {:.3}s",
-        load_start.elapsed().as_secs_f64()
-    );
+    let loaded = AutoModel::load_model(device, &checkpoint, &options)
+        .expect("load_model should succeed");
+    eprintln!("[bench] Model loaded in {:.3}s", load_start.elapsed().as_secs_f64());
 
     let vla = loaded.vla().expect("loaded model should be VLA");
     let contract = vla.contract();
@@ -290,17 +272,11 @@ fn real_weights_benchmark_10() {
         let rng = RngKey::new(42, i as u64, 0);
         let request = VlaRequest::generated(&observation, rng);
         let t0 = std::time::Instant::now();
-        let actions = vla
-            .infer_host_f32(&request)
-            .expect("inference should succeed");
+        let actions = vla.infer_host_f32(&request).expect("inference should succeed");
         let elapsed = t0.elapsed().as_secs_f64();
         let non_finite = actions.iter().filter(|x| !x.is_finite()).count();
         assert_eq!(non_finite, 0, "iteration {i}: non-finite actions");
-        eprintln!(
-            "[bench] iter {i}: {:.3}s ({} actions)",
-            elapsed,
-            actions.len()
-        );
+        eprintln!("[bench] iter {i}: {:.3}s ({} actions)", elapsed, actions.len());
         latencies.push(elapsed);
     }
 
@@ -313,6 +289,7 @@ fn real_weights_benchmark_10() {
         latencies[0], warm_avg, warm_min, warm_max,
     );
 }
+
 
 /// Repeated synthetic inference — A1 leak reproduction / regression check.
 ///
@@ -346,9 +323,7 @@ fn ascend_synthetic_e2e_inference_repeated() {
     let tmp = std::env::temp_dir().join("apxinf_ascend_e2e_repeated");
     std::fs::create_dir_all(&tmp).expect("create temp dir");
 
-    eprintln!(
-        "[test] Loading synthetic PI0.5 BF16 on NPU:0 (repeated, eager, iters={iterations})..."
-    );
+    eprintln!("[test] Loading synthetic PI0.5 BF16 on NPU:0 (repeated, eager, iters={iterations})...");
     let loaded = AutoModel::load_model(Device::Npu(0), &tmp, &options)
         .expect("load_model should succeed with synthetic weights");
     let vla = loaded.vla().expect("loaded model should be VLA");
@@ -377,157 +352,7 @@ fn ascend_synthetic_e2e_inference_repeated() {
         let elapsed = t0.elapsed().as_secs_f64();
         let non_finite = actions.iter().filter(|x| !x.is_finite()).count();
         assert_eq!(non_finite, 0, "iteration {i}: non-finite actions");
-        eprintln!(
-            "[test] iter {i}: {elapsed:.3}s actions={} non_finite={non_finite}",
-            actions.len()
-        );
+        eprintln!("[test] iter {i}: {elapsed:.3}s actions={} non_finite={non_finite}", actions.len());
     }
     eprintln!("[test] REPEATED PASS: {iterations} inferences OK");
-}
-
-/// The INT8 variant uses the same owning preparation contract as BF16.
-/// Run against an original BF16 checkpoint with APXINF_WEIGHTS_PATH set.
-#[cfg(feature = "ascend")]
-#[test]
-#[ignore = "requires an Ascend NPU and original PI0.5 checkpoint"]
-fn ascend_int8_preparation_lifecycle() {
-    ascend_preparation_lifecycle("int8_dynamic");
-}
-
-#[cfg(feature = "ascend")]
-#[test]
-#[ignore = "requires an Ascend NPU and original PI0.5 checkpoint"]
-fn ascend_bf16_preparation_lifecycle() {
-    ascend_preparation_lifecycle("bf16");
-}
-
-#[cfg(feature = "ascend")]
-fn ascend_preparation_lifecycle(variant: &str) {
-    use apxinf_core::Tensor;
-    use apxinf_model::{ExecutionMode, ExecutionPolicy, PreparationStatus};
-    let checkpoint = std::env::var("APXINF_WEIGHTS_PATH").expect("original checkpoint path");
-    let options = LoadOptions {
-        model_name: Some("pi05".into()),
-        model_variant: Some(variant.into()),
-        ..LoadOptions::default()
-    };
-    let loaded =
-        AutoModel::load_model(Device::Npu(0), std::path::Path::new(&checkpoint), &options).unwrap();
-    let vla = loaded.vla().unwrap();
-    assert_eq!(vla.model_variant(), Some(variant));
-    let c = vla.contract();
-    let observation = Observation {
-        vision: VisionObservation::RgbU8 {
-            bytes: vec![128; c.num_views * c.image_size * c.image_size * 3],
-            layout: ImageLayout::Nhwc,
-        },
-        token_ids: vec![1, 2, 3, 4, 5],
-        state: None,
-        action_mask: None,
-    };
-    let noise = Tensor::from_f32(
-        c.action_shape.to_vec(),
-        &(0..c.action_shape.iter().product())
-            .map(|i| (i % 17) as f32 * 0.01)
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let request = VlaRequest::provided(&observation, &noise);
-    let copy = |a: &apxinf_model::Action| {
-        apxinf_ascend::l3::transfers::to_cpu(a.tensor())
-            .unwrap()
-            .to_f32_vec()
-            .unwrap()
-    };
-    let eager = vla.prepare_for(&request, ExecutionPolicy::Eager).unwrap();
-    assert!(matches!(
-        eager.status(),
-        PreparationStatus::Ready {
-            mode: ExecutionMode::Eager,
-            fallback_reason: None
-        }
-    ));
-    let expected = copy(&eager.run(&request).unwrap());
-    let graph = vla
-        .prepare_for(&request, ExecutionPolicy::RequireGraph)
-        .unwrap();
-    assert!(matches!(
-        graph.status(),
-        PreparationStatus::Ready {
-            mode: ExecutionMode::Graph,
-            fallback_reason: None
-        }
-    ));
-    let first_output = graph.run(&request).unwrap();
-    assert_eq!(copy(&first_output), expected);
-    let address = match first_output.tensor().storage() {
-        apxinf_core::Storage::Gpu { handle, .. } => handle.ptr(),
-        _ => panic!("device output"),
-    };
-    let second_output = graph.run(&request).unwrap();
-    assert!(
-        matches!(second_output.tensor().storage(),apxinf_core::Storage::Gpu { handle, .. } if handle.ptr() == address)
-    );
-    drop(first_output);
-    drop(second_output);
-    let old_no_graph = std::env::var_os("APXINF_NO_GRAPH");
-    std::env::set_var("APXINF_NO_GRAPH", "1");
-    assert!(vla
-        .prepare_for(&request, ExecutionPolicy::RequireGraph)
-        .is_err());
-    let fallback = vla
-        .prepare_for(&request, ExecutionPolicy::PreferGraph)
-        .unwrap();
-    assert!(matches!(
-        fallback.status(),
-        PreparationStatus::Ready {
-            mode: ExecutionMode::Eager,
-            fallback_reason: Some(_)
-        }
-    ));
-    assert_eq!(copy(&fallback.run(&request).unwrap()), expected);
-    drop(fallback);
-    if let Some(value) = old_no_graph {
-        std::env::set_var("APXINF_NO_GRAPH", value);
-    } else {
-        std::env::remove_var("APXINF_NO_GRAPH");
-    }
-    let mut changed = observation.clone();
-    changed.token_ids[0] = 6;
-    if let VisionObservation::RgbU8 { bytes, .. } = &mut changed.vision {
-        for b in bytes {
-            *b = 64;
-        }
-    }
-    let changed_noise = Tensor::from_f32(
-        c.action_shape.to_vec(),
-        &vec![0.2; c.action_shape.iter().product()],
-    )
-    .unwrap();
-    let changed_request = VlaRequest::provided(&changed, &changed_noise);
-    let changed_eager = copy(&eager.run(&changed_request).unwrap());
-    let changed_graph = copy(&graph.run(&changed_request).unwrap());
-    assert_eq!(changed_graph, changed_eager);
-    assert_ne!(changed_graph, expected);
-    assert!(changed_graph.iter().all(|v| v.is_finite()));
-    let mut incompatible = changed.clone();
-    incompatible.token_ids.push(7);
-    assert!(graph
-        .run(&VlaRequest::provided(&incompatible, &changed_noise))
-        .is_err());
-    assert_eq!(copy(&graph.run(&request).unwrap()), expected);
-    let generated = VlaRequest::generated(&observation, RngKey::new(42, 0, 0));
-    let first_rng = copy(&graph.run(&generated).unwrap());
-    assert_eq!(copy(&graph.run(&generated).unwrap()), first_rng);
-    let next_rng = VlaRequest::generated(&observation, RngKey::new(42, 1, 0));
-    assert_ne!(copy(&graph.run(&next_rng).unwrap()), first_rng);
-    vla.clear_prepared().unwrap();
-    drop(eager);
-    drop(loaded);
-    // Caller-owned plans remain usable after runner/loader destruction.
-    let retained = graph.run(&request).unwrap();
-    assert_eq!(copy(&retained), expected);
-    drop(graph);
-    // An output view retains its allocation after the plan is destroyed.
-    assert_eq!(copy(&retained), expected);
 }

@@ -131,9 +131,7 @@ pub fn cat(
             crate::acl_tensor::AclTensor::from_device(ptr, t.shape(), dtype)
         })
         .collect();
-    let raw_ptrs: Vec<*const crate::ffi::aclnn::aclTensor> =
-        acl_tensors.iter().map(|t| t.raw() as *const _).collect();
-    let acl_list = crate::acl_tensor::AclTensorList::new(&raw_ptrs);
+    let acl_list = crate::acl_tensor::AclTensorList::new(acl_tensors).map_err(Error::Other)?;
 
     crate::acl_tensor::run_op(
         |ws, exec| unsafe {

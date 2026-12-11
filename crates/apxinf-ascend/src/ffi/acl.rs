@@ -88,6 +88,8 @@ extern "C" {
 
     /// Get the currently set device ID.
     pub fn aclrtGetDevice(device_id: *mut c_int) -> aclError;
+
+    pub fn aclrtGetSocName() -> *const c_char;
 }
 
 // ── Context management ────────────────────────────────────────────────

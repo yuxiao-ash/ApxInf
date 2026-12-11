@@ -1,7 +1,7 @@
 //! Attention operations — FAS (FlashAttentionScore).
 //!
-//! Uses `aclnnFlashAttentionScore` for all attention computation.
-//! PFA (PromptFlashAttention) may lack compiled kernels on some CANN stacks;
+//! Uses `aclnnFlashAttentionScore` for general attention.
+//! PFA (PromptFlashAttention) has no compiled kernels on 950PR (CANN 9.1.0),
 //! but FAS has 1428+ tiling key variants available.
 //!
 //! Key requirement: softmaxMaxOut/softmaxSumOut must be [batch, heads, seq, 8] FP32.
@@ -72,7 +72,7 @@ impl<'a> AttentionArgs<'a> {
 /// Attention via `aclnnFlashAttentionScore`.
 ///
 /// Input layout: BSND (B=batch, S=seq, N=heads, D=head_dim).
-/// FAS supports head_dim=72 natively (no padding needed).
+/// FAS on 950PR supports head_dim=72 natively (no padding needed).
 ///
 /// Required softmax output tensors:
 /// - softmaxMaxOut: [batch, heads, seq, 8] FP32
@@ -172,6 +172,199 @@ pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> 
     .map_err(|e| Error::Other(format!("attention: {e}")))?;
 
     Ok(())
+}
+
+/// Prepared unmasked BF16 MQA for 50 tokens, 8 query heads and 1001 KV rows.
+#[derive(Clone)]
+pub struct Bf16Mqa910b {
+    device_id: usize,
+}
+
+impl Bf16Mqa910b {
+    const QUERY: [usize; 4] = [1, 50, 8, 256];
+    const KV: [usize; 4] = [1, 1001, 1, 256];
+    const ALIGNED_KV: [usize; 4] = [1, 1024, 1, 256];
+    #[cfg(feature = "action-qkv-rope-910b")]
+    const PREFIX_ROWS: usize = 951;
+    const ROWS: usize = Self::QUERY[1] * Self::QUERY[2];
+    const KEYS: usize = Self::KV[1];
+
+    /// Select the specialized path before graph capture.
+    pub fn prepare(ctx: &AscendNewContext) -> Result<Option<Self>> {
+        #[cfg(feature = "action-qkv-rope-910b")]
+        {
+            ctx.ensure_context();
+            if super::supports_910b4_1_kernels() {
+                return Ok(Some(Self {
+                    device_id: ctx.device_id(),
+                }));
+            }
+        }
+        let _ = ctx;
+        Ok(None)
+    }
+
+    /// Reserve aligned caches for the fixed prefix/suffix geometry. The
+    /// suffix is overwritten by RoPE and the remaining rows stay zero.
+    pub fn try_reserve_aligned_kv(
+        &self,
+        ctx: &AscendNewContext,
+        key: &Tensor,
+        value: &Tensor,
+        valid_rows: usize,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        #[cfg(feature = "action-qkv-rope-910b")]
+        {
+            let shape = key.shape().dims();
+            if ctx.device_id() == self.device_id
+                && valid_rows == Self::KEYS
+                && (shape == [Self::PREFIX_ROWS, Self::KV[3]]
+                    || shape == [Self::PREFIX_ROWS, 1, Self::KV[3]])
+                && value.shape() == key.shape()
+                && [key, value].into_iter().all(|t| {
+                    t.dtype() == DType::BF16
+                        && t.device() == apxinf_core::Device::Npu(self.device_id)
+                })
+            {
+                let shape = Shape::new(vec![Self::ALIGNED_KV[1], Self::KV[3]]);
+                let cache_k = ctx.allocate_output(shape.clone(), DType::BF16)?;
+                let cache_v = ctx.allocate_output(shape, DType::BF16)?;
+                let status = unsafe {
+                    aclrtlaunch_apxinf_action_reserve_aligned_kv_910b(
+                        (Self::ALIGNED_KV[1] / 32) as u32,
+                        ctx.raw_stream(),
+                        device_ptr(key)? as *mut _,
+                        device_ptr(value)? as *mut _,
+                        device_ptr(&cache_k)? as *mut _,
+                        device_ptr(&cache_v)? as *mut _,
+                    )
+                };
+                crate::ffi::acl::check(status as i32, "reserve aligned BF16 action KV")
+                    .map_err(Error::Other)?;
+                if !crate::acl_tensor::is_in_session() {
+                    ctx.inner().synchronize_stream().map_err(Error::Other)?;
+                }
+                return Ok(Some((cache_k, cache_v)));
+            }
+        }
+        let _ = (ctx, key, value, valid_rows);
+        Ok(None)
+    }
+
+    pub fn storage_rows(&self, valid_rows: usize, available_rows: usize) -> usize {
+        if valid_rows == Self::KEYS && available_rows == Self::ALIGNED_KV[1] {
+            available_rows
+        } else {
+            valid_rows
+        }
+    }
+
+    pub fn matches(&self, args: &AttentionArgs<'_>) -> bool {
+        args.key.shape().dims() == Self::KV && self.matches_with_valid_rows(args, Self::KEYS)
+    }
+
+    pub fn matches_with_valid_rows(&self, args: &AttentionArgs<'_>, valid_rows: usize) -> bool {
+        valid_rows == Self::KEYS
+            && args.mask == AttentionMask::None
+            && (args.scale == 0.0 || args.scale == 0.0625)
+            && args.output_scale == 1.0
+            && args.query.shape().dims() == Self::QUERY
+            && args.out.shape().dims() == Self::QUERY
+            && (args.key.shape().dims() == Self::KV || args.key.shape().dims() == Self::ALIGNED_KV)
+            && args.value.shape() == args.key.shape()
+            && [args.query, args.key, args.value, &*args.out]
+                .into_iter()
+                .all(|t| t.dtype() == DType::BF16
+                    && t.device() == apxinf_core::Device::Npu(self.device_id))
+    }
+
+    pub fn run(&self, ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> {
+        if !self.matches(&args) {
+            return Err(Error::Other("BF16 MQA shape/dtype/device mismatch".into()));
+        }
+        self.run_with_valid_rows(ctx, args, Self::KEYS)
+    }
+
+    pub fn run_with_valid_rows(
+        &self,
+        ctx: &AscendNewContext,
+        args: AttentionArgs<'_>,
+        valid_rows: usize,
+    ) -> Result<()> {
+        if ctx.device_id() != self.device_id || !self.matches_with_valid_rows(&args, valid_rows) {
+            return Err(Error::Other("BF16 MQA shape/dtype/device mismatch".into()));
+        }
+
+        #[cfg(feature = "action-qkv-rope-910b")]
+        return self.run_910b(ctx, args);
+        #[cfg(not(feature = "action-qkv-rope-910b"))]
+        Err(Error::Other("BF16 MQA requires the 910B kernel feature".into()))
+    }
+
+    #[cfg(feature = "action-qkv-rope-910b")]
+    fn run_910b(&self, ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> {
+        use super::gemm::{gemm, GemmArgs};
+        use crate::ffi::acl;
+        use std::ffi::c_void;
+
+        // All queries use the same KV head. Flatten token and head without a copy.
+        let query_shape = Shape::new(vec![Self::ROWS, Self::QUERY[3]]);
+        let storage_rows = args.key.shape().dims()[1];
+        let kv_shape = Shape::new(vec![storage_rows, Self::KV[3]]);
+        let score_shape = Shape::new(vec![Self::ROWS, storage_rows]);
+        let query = args.query.reshape(query_shape.clone())?;
+        let key = args.key.reshape(kv_shape.clone())?;
+        let value = args.value.reshape(kv_shape)?;
+        let mut out = args.out.reshape(query_shape)?;
+        let mut scores = ctx.allocate_output(score_shape.clone(), DType::BF16)?;
+        let probabilities = ctx.allocate_output(score_shape, DType::BF16)?;
+        gemm(ctx, GemmArgs::new(&query, &key, &mut scores).with_transposed_rhs())?;
+
+        let stream = ctx.raw_stream();
+        let launch_softmax = if storage_rows == Self::ALIGNED_KV[1] {
+            aclrtlaunch_apxinf_action_aligned_softmax_910b
+        } else {
+            aclrtlaunch_apxinf_action_scaled_softmax_910b
+        };
+        let status = unsafe {
+            launch_softmax(
+                (Self::ROWS / 16) as u32,
+                stream,
+                device_ptr(&scores)? as *mut c_void,
+                device_ptr(&probabilities)? as *mut c_void,
+            )
+        };
+        acl::check(status as i32, "BF16 action scaled softmax").map_err(Error::Other)?;
+        if !crate::acl_tensor::is_in_session() {
+            ctx.inner().synchronize_stream().map_err(Error::Other)?;
+        }
+
+        gemm(ctx, GemmArgs::new(&probabilities, &value, &mut out))
+    }
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+extern "C" {
+    fn aclrtlaunch_apxinf_action_reserve_aligned_kv_910b(
+        blocks: u32,
+        stream: crate::ffi::acl::aclrtStream,
+        prefix_k: *mut std::ffi::c_void,
+        prefix_v: *mut std::ffi::c_void,
+        cache_k: *mut std::ffi::c_void,
+        cache_v: *mut std::ffi::c_void,
+    ) -> u32;
+    fn aclrtlaunch_apxinf_action_aligned_softmax_910b(
+        blocks: u32,
+        stream: crate::ffi::acl::aclrtStream,
+        scores: *mut std::ffi::c_void,
+        probabilities: *mut std::ffi::c_void,
+    ) -> u32;
+    fn aclrtlaunch_apxinf_action_scaled_softmax_910b(
+        blocks: u32,
+        stream: crate::ffi::acl::aclrtStream,
+        scores: *mut std::ffi::c_void,
+        probabilities: *mut std::ffi::c_void,
+    ) -> u32;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────

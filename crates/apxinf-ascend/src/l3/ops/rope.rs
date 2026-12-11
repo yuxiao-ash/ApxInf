@@ -1,7 +1,6 @@
 //! RoPE (Rotary Position Embedding) operations.
 //!
-//! Uses `aclnnApplyRotaryPosEmb` for the rotation. QKV splitting and
-//! KV cache writes are handled via D2D copies.
+//! Splits the QKV projection into separate destinations and applies rotation to Q and K.
 //!
 //! cos/sin tables are cached in a thread-local keyed by
 //! `(seq_len, head_dim, theta, position_offset, n_heads)` so that
@@ -197,75 +196,88 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     let k_out_ptr = k_out_base + kv_offset_bytes;
     let v_out_ptr = v_out_base + kv_offset_bytes;
 
-    #[cfg(feature = "910b-fusions")]
-    if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
-        && super::fusions_910b::experiment_flag("l_rope_v2")
-        && super::fusions_910b::supports_rope_v2(ctx, &args)
-    {
-        let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
-        super::fusions_910b::enqueue_rope_v2(ctx, &args, cos, sin)?;
-        return Ok(());
-    }
-    #[cfg(feature = "910b-fusions")]
-    if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
-        && super::fusions_910b::supports_rope(ctx, &args)
-    {
-        let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
-        super::fusions_910b::enqueue_rope(ctx, &args, cos, sin)?;
-        return Ok(());
-    }
-    // Vision split+bias: one vector pass replaces SplitWithSize + 3 bias Adds.
-    #[cfg(feature = "910b-fusions")]
+    #[cfg(feature = "action-qkv-rope-910b")]
     if args.semantic == RopeSemantic::SplitQkvBias
-        && super::fusions_910b::experiment_flag("v_qkv_bias")
-        && super::fusions_910b::experiment_flag("v_qkv_bias_v2")
-        && super::fusions_910b::supports_qkv_bias_v2(ctx, &args)
+        && qkv_dims == [768, 3456]
+        && (q_heads, kv_heads, head_dim) == (16, 16, 72)
+        && args.kv_output_offset == 0
     {
-        super::fusions_910b::enqueue_qkv_bias_v2(ctx, &args)?;
-        return Ok(());
-    }
-    #[cfg(feature = "910b-fusions")]
-    if args.semantic == RopeSemantic::SplitQkvBias
-        && super::fusions_910b::experiment_flag("v_qkv_bias")
-        && super::fusions_910b::supports_qkv_bias(ctx, &args)
-    {
-        super::fusions_910b::enqueue_qkv_bias(ctx, &args)?;
-        return Ok(());
-    }
-    // Split Q, K, V out of the contiguous QKV buffer.
-    //
-    // iter_27: this used to be three `aclnnSlice` launches. The comment that stood here said
-    // `aclnnSplitWithSize` SIGSEGVs on this stack, citing "iter4 + iter8" -- but that comment
-    // predates both of those rounds (it arrived with the initial `release` commit on 2026-11-18,
-    // ten days before iter_4), and a direct probe on this device returns
-    // GetWorkspaceSize rc=0 / SplitWithSize rc=0 / sync rc=0. The crash never reproduced here,
-    // so the claim was never evidence for anything in this repository.
-    //
-    // One launch instead of three matters because each of those slices measured only 3.02 us
-    // for a 768x1152 copy, which is launch-bound rather than copy-bound: the data movement is
-    // the same either way, so all this can save is the two extra launch/prologue sequences.
-    let qkv_shape = Shape::new(vec![seq_len, total_cols]);
-    // APXINF_QKV_SPLIT=slice restores the three-launch path; anything else uses the single
-    // launch. An error is propagated rather than retried: a failed split may have already
-    // written part of the outputs, so running the slices afterwards would copy over them.
-    let split_once = std::env::var("APXINF_QKV_SPLIT").map(|v| v != "slice").unwrap_or(true);
-    if split_once {
-        super::aclnn_split_with_size(
-            qkv_ptr,
-            &qkv_shape,
-            &[q_out_ptr, k_out_ptr, v_out_ptr],
-            &[q_cols as i64, kv_cols as i64, kv_cols as i64],
-            dtype,
-            stream,
-        )?;
-    } else {
-        super::aclnn_slice_2d(qkv_ptr, &qkv_shape, q_out_ptr, seq_len, q_cols, 0, dtype, stream)?;
-        super::aclnn_slice_2d(qkv_ptr, &qkv_shape, k_out_ptr, seq_len, kv_cols, q_cols as i64, dtype, stream)?;
-        super::aclnn_slice_2d(qkv_ptr, &qkv_shape, v_out_ptr, seq_len, kv_cols, (q_cols + kv_cols) as i64, dtype, stream)?;
+        if let Some(bias) = args.bias {
+            if try_vision_qkv_bias(ctx, &args, bias)? {
+                return Ok(());
+            }
+        }
     }
 
-    // Add bias if present (for SplitQkvBias semantic). Works in place on each
-    // output segment — when q/k/v are QKV views, this adds into the QKV buffer.
+    #[cfg(feature = "action-qkv-rope-910b")]
+    if args.semantic == RopeSemantic::SplitQkvRope
+        && args.bias.is_none()
+        && dtype == DType::BF16
+        && (q_heads, kv_heads, head_dim) == (8, 1, 256)
+        && super::supports_910b4_1_kernels()
+    {
+        let launch = match (qkv_dims, args.kv_output_offset) {
+            ([50, 2560], offset) if offset > 0 => {
+                Some((25, aclrtlaunch_apxinf_action_qkv_rope_910b as QkvRopeLaunch))
+            }
+            ([951, 2560], 0)
+                if [&*args.q, &*args.k, &*args.v]
+                    .into_iter()
+                    .zip([[951, 8, 256], [951, 1, 256], [951, 1, 256]])
+                    .all(|(tensor, shape)| {
+                        tensor.shape().dims() == shape
+                            && tensor.dtype() == DType::BF16
+                            && tensor.device() == Device::Npu(ctx.device_id())
+                    })
+                    && args.qkv.device() == Device::Npu(ctx.device_id())
+                    && [qkv_ptr, q_out_ptr, k_out_ptr, v_out_ptr]
+                        .into_iter()
+                        .all(|ptr| ptr != 0 && ptr % 32 == 0) =>
+            {
+                Some((40, aclrtlaunch_apxinf_prefix_qkv_rope_910b as QkvRopeLaunch))
+            }
+            _ => None,
+        };
+        if let Some((blocks, launch)) = launch {
+            let (cos_ptr, sin_ptr) = get_or_compute_cos_sin(
+                ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads,
+            )?;
+            let status = unsafe {
+                launch(
+                    blocks,
+                    stream,
+                    qkv_ptr as *mut _,
+                    cos_ptr as *mut _,
+                    sin_ptr as *mut _,
+                    q_out_ptr as *mut _,
+                    k_out_ptr as *mut _,
+                    v_out_ptr as *mut _,
+                )
+            };
+            crate::ffi::acl::check(status as i32, "fused QKV RoPE").map_err(Error::Other)?;
+            if !crate::acl_tensor::is_in_session() {
+                let status = unsafe { crate::ffi::acl::aclrtSynchronizeStream(stream) };
+                crate::ffi::acl::check(status, "synchronize fused QKV RoPE").map_err(Error::Other)?;
+            }
+            return Ok(());
+        }
+    }
+
+    // Split the contiguous projection directly into the Q buffer and K/V
+    // destinations, including the append offset for a persistent cache.
+    let qkv_shape = Shape::new(vec![seq_len, total_cols]);
+    super::aclnn_split_with_size(
+        qkv_ptr,
+        &qkv_shape,
+        &[q_out_ptr, k_out_ptr, v_out_ptr],
+        &[q_cols as i64, kv_cols as i64, kv_cols as i64],
+        dtype,
+        stream,
+    )?;
+
+    // Add bias if present (for SplitQkvBias semantic).
+    // Uses aclnnExpand to tile bias [1, cols] → [seq_len, cols], then aclnnAdd.
+    // This replaces the per-token add_inplace loop (was 2*seq_len ops/section → 3 ops/section).
     if let Some(bias) = args.bias {
         let bias_ptr = device_ptr(bias)?;
         add_inplace_2d(ctx, q_out_ptr, bias_ptr, seq_len, q_cols, dtype)?;
@@ -273,108 +285,157 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
         add_inplace_2d(ctx, v_out_ptr, bias_ptr + (q_cols + kv_cols) * elem_size, seq_len, kv_cols, dtype)?;
     }
 
-    // Apply RoPE to Q and K (SplitQkvRope).
-    //
-    // Default path: a single fused `aclnnApplyRotaryPosEmb` (TND layout=4)
-    // rotates Q and K in one kernel.  Set APXINF_ROPE_OP=split
-    // to fall back to the two-call path.
-    //
-    // NOTE (root cause of the earlier "apply != RPE" observation): the cos/sin
-    // tables MUST be full head_dim [S,1,D] with the half frequencies repeated.
-    // A half-length [S,1,D/2] table makes ApplyRotaryPosEmb run in partial-rope
-    // mode (rotates only the first D/2 columns, tail pass-through) -> wrong
-    // values. Our cached tables are full-D (cat(freqs, freqs)), so the apply
-    // path is bitwise-safe.
+    // Apply RoPE to Q (and K if SplitQkvRope)
     if args.semantic == RopeSemantic::SplitQkvRope {
         // cos/sin are cached on device — warmup pass computes + H2D,
         // capture pass reuses cached device pointers (no H2D during RI capture).
-        let (cos_ptr, sin_ptr) = get_or_compute_cos_sin(
+        let (cos_q_ptr, sin_q_ptr) = get_or_compute_cos_sin(
             ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads,
         )?;
+        let (cos_k_ptr, sin_k_ptr) = get_or_compute_cos_sin(
+            ctx, seq_len, head_dim, args.theta, args.position_offset, kv_heads,
+        )?;
 
-        let cos_shape = Shape::new(vec![seq_len, 1, head_dim]);
-        let sin_shape = Shape::new(vec![seq_len, 1, head_dim]);
+        let cos_q_shape = Shape::new(vec![seq_len, 1, head_dim]);
+        let sin_q_shape = Shape::new(vec![seq_len, 1, head_dim]);
         let q_shape = Shape::new(vec![seq_len, q_heads, head_dim]);
+        let acl_q = crate::acl_tensor::AclTensor::from_device(q_out_ptr, &q_shape, dtype);
+        let acl_cos_q = crate::acl_tensor::AclTensor::from_device(cos_q_ptr, &cos_q_shape, dtype);
+        let acl_sin_q = crate::acl_tensor::AclTensor::from_device(sin_q_ptr, &sin_q_shape, dtype);
+
+        crate::acl_tensor::run_op(
+            |ws, exec| unsafe {
+                crate::ffi::aclnn::aclnnRotaryPositionEmbeddingGetWorkspaceSize(
+                    acl_q.raw(),
+                    acl_cos_q.raw(),
+                    acl_sin_q.raw(),
+                    0,
+                    acl_q.raw(),
+                    ws,
+                    exec,
+                )
+            },
+            |ws, ws_size, exec, s| unsafe {
+                crate::ffi::aclnn::aclnnRotaryPositionEmbedding(ws, ws_size, exec, s)
+            },
+            stream,
+            "aclnnRotaryPositionEmbedding(Q)",
+        )
+        .map_err(|e| Error::Other(format!("rope Q: {e}")))?;
+
+        let cos_k_shape = Shape::new(vec![seq_len, 1, head_dim]);
+        let sin_k_shape = Shape::new(vec![seq_len, 1, head_dim]);
         let k_shape = Shape::new(vec![seq_len, kv_heads, head_dim]);
-        let use_apply =
-            matches!(std::env::var("APXINF_ROPE_OP").as_deref(), Ok("apply") | Err(_));
+        let acl_k = crate::acl_tensor::AclTensor::from_device(k_out_ptr, &k_shape, dtype);
+        let acl_cos_k = crate::acl_tensor::AclTensor::from_device(cos_k_ptr, &cos_k_shape, dtype);
+        let acl_sin_k = crate::acl_tensor::AclTensor::from_device(sin_k_ptr, &sin_k_shape, dtype);
 
-        if use_apply {
-            // One fused op: query + key rotated in place by a single kernel.
-            let acl_q = crate::acl_tensor::AclTensor::from_device(q_out_ptr, &q_shape, dtype);
-            let acl_k = crate::acl_tensor::AclTensor::from_device(k_out_ptr, &k_shape, dtype);
-            let acl_cos = crate::acl_tensor::AclTensor::from_device(cos_ptr, &cos_shape, dtype);
-            let acl_sin = crate::acl_tensor::AclTensor::from_device(sin_ptr, &sin_shape, dtype);
-            crate::acl_tensor::run_op(
-                |ws, exec| unsafe {
-                    crate::ffi::aclnn::aclnnApplyRotaryPosEmbGetWorkspaceSize(
-                        acl_q.raw(),
-                        acl_k.raw(),
-                        acl_cos.raw(),
-                        acl_sin.raw(),
-                        4, // TND: [T,N,D] q/k + [T,1,D] cos/sin
-                        ws,
-                        exec,
-                    )
-                },
-                |ws, ws_size, exec, s| unsafe {
-                    crate::ffi::aclnn::aclnnApplyRotaryPosEmb(ws, ws_size, exec, s)
-                },
-                stream,
-                "aclnnApplyRotaryPosEmb(QK)",
-            )
-            .map_err(|e| Error::Other(format!("rope apply(QK): {e}")))?;
-        } else {
-            // Legacy two-call path: RPE(Q) then RPE(K), mode=0 (half).
-            let acl_q = crate::acl_tensor::AclTensor::from_device(q_out_ptr, &q_shape, dtype);
-            let acl_cos = crate::acl_tensor::AclTensor::from_device(cos_ptr, &cos_shape, dtype);
-            let acl_sin = crate::acl_tensor::AclTensor::from_device(sin_ptr, &sin_shape, dtype);
-            crate::acl_tensor::run_op(
-                |ws, exec| unsafe {
-                    crate::ffi::aclnn::aclnnRotaryPositionEmbeddingGetWorkspaceSize(
-                        acl_q.raw(),
-                        acl_cos.raw(),
-                        acl_sin.raw(),
-                        0,
-                        acl_q.raw(),
-                        ws,
-                        exec,
-                    )
-                },
-                |ws, ws_size, exec, s| unsafe {
-                    crate::ffi::aclnn::aclnnRotaryPositionEmbedding(ws, ws_size, exec, s)
-                },
-                stream,
-                "aclnnRotaryPositionEmbedding(Q)",
-            )
-            .map_err(|e| Error::Other(format!("rope Q: {e}")))?;
-
-            // RoPE(K) is in-place on k_out: when k is a QKV-view, k_out IS the
-            // QKV K segment; when k is a cache, the slice above already filled it.
-            let acl_k = crate::acl_tensor::AclTensor::from_device(k_out_ptr, &k_shape, dtype);
-            crate::acl_tensor::run_op(
-                |ws, exec| unsafe {
-                    crate::ffi::aclnn::aclnnRotaryPositionEmbeddingGetWorkspaceSize(
-                        acl_k.raw(),
-                        acl_cos.raw(),
-                        acl_sin.raw(),
-                        0,
-                        acl_k.raw(),
-                        ws,
-                        exec,
-                    )
-                },
-                |ws, ws_size, exec, s| unsafe {
-                    crate::ffi::aclnn::aclnnRotaryPositionEmbedding(ws, ws_size, exec, s)
-                },
-                stream,
-                "aclnnRotaryPositionEmbedding(K)",
-            )
-            .map_err(|e| Error::Other(format!("rope K: {e}")))?;
-        }
+        crate::acl_tensor::run_op(
+            |ws, exec| unsafe {
+                crate::ffi::aclnn::aclnnRotaryPositionEmbeddingGetWorkspaceSize(
+                    acl_k.raw(),
+                    acl_cos_k.raw(),
+                    acl_sin_k.raw(),
+                    0,
+                    acl_k.raw(),
+                    ws,
+                    exec,
+                )
+            },
+            |ws, ws_size, exec, s| unsafe {
+                crate::ffi::aclnn::aclnnRotaryPositionEmbedding(ws, ws_size, exec, s)
+            },
+            stream,
+            "aclnnRotaryPositionEmbedding(K)",
+        )
+        .map_err(|e| Error::Other(format!("rope K: {e}")))?;
     }
 
     Ok(())
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+type QkvRopeLaunch = unsafe extern "C" fn(
+    u32,
+    crate::ffi::acl::aclrtStream,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+) -> u32;
+
+#[cfg(feature = "action-qkv-rope-910b")]
+extern "C" {
+    fn aclrtlaunch_apxinf_action_qkv_rope_910b(
+        blocks: u32,
+        stream: crate::ffi::acl::aclrtStream,
+        qkv: *mut std::ffi::c_void,
+        cos: *mut std::ffi::c_void,
+        sin: *mut std::ffi::c_void,
+        q: *mut std::ffi::c_void,
+        k: *mut std::ffi::c_void,
+        v: *mut std::ffi::c_void,
+    ) -> u32;
+    fn aclrtlaunch_apxinf_prefix_qkv_rope_910b(
+        blocks: u32,
+        stream: crate::ffi::acl::aclrtStream,
+        qkv: *mut std::ffi::c_void,
+        cos: *mut std::ffi::c_void,
+        sin: *mut std::ffi::c_void,
+        q: *mut std::ffi::c_void,
+        k: *mut std::ffi::c_void,
+        v: *mut std::ffi::c_void,
+    ) -> u32;
+    fn aclrtlaunch_apxinf_vision_qkv_bias_910b(
+        blocks: u32,
+        stream: crate::ffi::acl::aclrtStream,
+        qkv: *mut std::ffi::c_void,
+        bias: *mut std::ffi::c_void,
+        q: *mut std::ffi::c_void,
+        k: *mut std::ffi::c_void,
+        v: *mut std::ffi::c_void,
+    ) -> u32;
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+fn try_vision_qkv_bias(ctx: &AscendNewContext, args: &RopeArgs<'_>, bias: &Tensor) -> Result<bool> {
+    use crate::{acl_tensor, ffi::acl};
+
+    let outputs = [&*args.q, &*args.k, &*args.v];
+    let tensors = [args.qkv, bias, outputs[0], outputs[1], outputs[2]];
+    if bias.shape().dims() != [3456]
+        || outputs.iter().any(|t| t.shape().dims() != [768, 16, 72])
+        || tensors.iter().any(|t| t.dtype() != DType::BF16 || t.device() != Device::Npu(ctx.device_id()))
+        || !super::supports_910b4_1_kernels()
+    {
+        return Ok(false);
+    }
+
+    let mut starts = [0; 5];
+    let mut ends = [0; 5];
+    for (index, tensor) in tensors.iter().enumerate() {
+        let start = device_ptr(tensor)?;
+        let end = start + tensor.size_in_bytes();
+        if start == 0 || start % 32 != 0
+            || (index >= 2 && (0..index).any(|i| start < ends[i] && starts[i] < end))
+        {
+            return Ok(false);
+        }
+        starts[index] = start;
+        ends[index] = end;
+    }
+
+    let stream = ctx.raw_stream();
+    let [qkv, bias, q, k, v] = starts.map(|ptr| ptr as *mut std::ffi::c_void);
+    let status = unsafe { aclrtlaunch_apxinf_vision_qkv_bias_910b(40, stream, qkv, bias, q, k, v) };
+    acl::check(status as i32, "BF16 vision QKV bias").map_err(Error::Other)?;
+    if !acl_tensor::is_in_session() {
+        let status = unsafe { acl::aclrtSynchronizeStream(stream) };
+        acl::check(status, "synchronize BF16 vision QKV bias").map_err(Error::Other)?;
+    }
+    Ok(true)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
@@ -389,10 +450,9 @@ fn device_ptr(tensor: &Tensor) -> Result<usize> {
     }
 }
 
-/// Element-wise add: dst[seq_len, cols] += bias[1, cols] (broadcast).
-/// Uses aclnnInplaceAdd with broadcasting — ONE op instead of the previous
-/// Expand-tile + InplaceAdd pair (skill MEM: avoid materialized broadcast).
-/// Same per-element BF16 add, so bitwise output is unchanged (verify-gated).
+/// Element-wise add: dst[seq_len, cols] += bias_tiled[seq_len, cols].
+/// Uses aclnnExpand to tile bias [1, cols] → [seq_len, cols], then aclnnInplaceAdd.
+/// 2 ops per section (expand + inplace_add), no copy-back needed.
 fn add_inplace_2d(
     ctx: &AscendNewContext,
     dst: usize,
@@ -401,8 +461,51 @@ fn add_inplace_2d(
     cols: usize,
     dtype: DType,
 ) -> Result<()> {
+    let elem_size = dtype.size_in_bytes();
+    let numel = seq_len * cols;
+    let bytes = numel * elem_size;
+    if bytes == 0 {
+        return Ok(());
+    }
+
     let out_shape = Shape::new(vec![seq_len, cols]);
     let bias_shape = Shape::new(vec![1, cols]);
-    super::aclnn_inplace_add(dst, bias, &out_shape, &bias_shape, dtype, ctx.raw_stream())
-        .map_err(|e| Error::Other(format!("rope add_inplace_2d broadcast: {e}")))
+
+    // Step 1: Expand bias [1, cols] → bias_tiled [seq_len, cols]
+    let bias_tiled_buf = crate::l3::buffer::AscendBuffer::alloc_zeros_session_aware(bytes, ctx.device_id())?;
+    let bias_tiled_ptr = bias_tiled_buf.raw_ptr();
+
+    let acl_bias = crate::acl_tensor::AclTensor::from_device(bias, &bias_shape, dtype);
+    let acl_bias_tiled = crate::acl_tensor::AclTensor::from_device(bias_tiled_ptr, &out_shape, dtype);
+    let acl_expand_shape = crate::acl_tensor::AclIntArray::new(&[seq_len as i64, cols as i64]);
+
+    crate::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::ffi::aclnn::aclnnExpandGetWorkspaceSize(
+                acl_bias.raw(),
+                acl_expand_shape.raw(),
+                acl_bias_tiled.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, ws_size, exec, s| unsafe {
+            crate::ffi::aclnn::aclnnExpand(ws, ws_size, exec, s)
+        },
+        ctx.raw_stream(),
+        "aclnnExpand (rope bias tile)",
+    )
+    .map_err(|e| Error::Other(format!("rope add_inplace_2d expand: {e}")))?;
+
+    // Step 2: dst += bias_tiled via aclnnInplaceAdd (no copy-back needed)
+    super::aclnn_inplace_add(
+        dst,
+        bias_tiled_ptr,
+        &out_shape,
+        &out_shape,
+        dtype,
+        ctx.raw_stream(),
+    )
+    .map_err(|e| Error::Other(format!("rope add_inplace_2d: {e}")))?;
+    Ok(())
 }

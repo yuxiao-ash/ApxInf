@@ -1,26 +1,15 @@
-//! GEMM operations — `aclnnMatmul` and `aclnnGeGlu`.
+//! GEMM and GeGLU operations for ND and prepacked NZ weights.
 
-use apxinf_core::{DType, Device, Error, Result, Tensor};
+use std::ffi::{c_void, CStr};
+
+use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
+
+use crate::acl_tensor::{self, AclTensor};
+use crate::ffi::{acl, aclnn};
 
 use crate::l3::context::AscendNewContext;
 
 // ── Policy / quantization types ───────────────────────────────────────
-
-/// Underlying aclnn implementation tactic for a GEMM semantic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GemmImpl {
-    /// `aclnnMatmul` — standard interface, graph-capture safe (default).
-    AclnnMatmul,
-    /// `aclnnFusedMatmul` — fused matmul + bias + activation, matches the
-    /// torch_npu FULL_FUSION path. Carries bias/activation via `GemmBiasArgs`.
-    AclnnFusedMatmul,
-}
-
-impl Default for GemmImpl {
-    fn default() -> Self {
-        Self::AclnnMatmul
-    }
-}
 
 /// GEMM tactic policy (simplified — no autotuning on Ascend).
 #[derive(Clone, Debug)]
@@ -32,7 +21,6 @@ pub struct GemmPolicy {
     pub graph_safe: bool,
     pub deterministic: bool,
     pub cache_dir: Option<String>,
-    pub impl_preference: GemmImpl,
 }
 
 impl Default for GemmPolicy {
@@ -45,7 +33,6 @@ impl Default for GemmPolicy {
             graph_safe: true,
             deterministic: false,
             cache_dir: None,
-            impl_preference: GemmImpl::AclnnMatmul,
         }
     }
 }
@@ -63,7 +50,7 @@ impl WeightVersion {
     }
 }
 
-/// Quantization mode for GEMM. Ascend implements None and W8A8.
+/// Quantization mode for GEMM (only `None` is implemented for BF16).
 #[derive(Clone, Debug)]
 pub enum GemmQuantization<'a> {
     None,
@@ -101,6 +88,7 @@ pub struct GemmArgs<'a> {
     pub output_scale: f32,
     pub policy: GemmPolicy,
     pub weight_version: Option<WeightVersion>,
+    pub transpose_rhs: bool,
 }
 
 impl<'a> GemmArgs<'a> {
@@ -114,6 +102,7 @@ impl<'a> GemmArgs<'a> {
             output_scale: 1.0,
             policy: GemmPolicy::default(),
             weight_version: None,
+            transpose_rhs: false,
         }
     }
 
@@ -123,6 +112,12 @@ impl<'a> GemmArgs<'a> {
             ..self
         }
     }
+
+    /// Read a contiguous [N, K] weight as the logical RHS [K, N].
+    pub fn with_transposed_rhs(mut self) -> Self {
+        self.transpose_rhs = true;
+        self
+    }
 }
 
 /// Arguments for fused GEMM + GeGLU.
@@ -130,164 +125,766 @@ pub struct GemmGegluArgs<'a> {
     pub gemm: GemmArgs<'a>,
 }
 
-/// Arguments for fused GEMM + bias: `out = a @ b + bias`.
-///
-/// Under `AclnnFusedMatmul`, bias is fused into the matmul kernel (no separate
-/// `aclnnAdd` launch). Under `AclnnMatmul`, this falls back to `aclnnMatmul`
-/// followed by `aclnnAdd` (2 launches).
-pub struct GemmBiasArgs<'a> {
-    pub gemm: GemmArgs<'a>,
-    pub bias: &'a Tensor,
+// ── Implementations ───────────────────────────────────────────────────
+
+/// BF16 RHS with 16×16 FRACTAL_NZ storage and a logical [K, N] shape.
+#[derive(Debug)]
+pub struct Bf16NzWeight {
+    storage: Tensor,
+    logical_shape: Shape,
+    physical_dims: [i64; 4],
 }
 
-/// Fused-op-type string tags for `aclnnFusedMatmul`.
-///
-/// Empty string = no activation (just matmul + bias). These must match the
-/// CANN `aclnnFusedMatmul` documented tags.
-const FUSED_OP_NONE: &str = "";
-const FUSED_OP_GELU: &str = "Gelu";
-const FUSED_OP_GELU_TANH: &str = "GeluTanh";
+impl Bf16NzWeight {
+    /// The NZ path is validated on the Ascend 910B family.
+    pub fn supported(ctx: &AscendNewContext) -> bool {
+        ctx.ensure_context();
+        let name = unsafe { acl::aclrtGetSocName() };
+        !name.is_null()
+            && unsafe { CStr::from_ptr(name) }.to_bytes().starts_with(b"Ascend910B")
+    }
 
-// ── Implementations ───────────────────────────────────────────────────
+    /// Convert an immutable weight before inference or graph capture.
+    pub fn pack(ctx: &AscendNewContext, weight: &Tensor) -> Result<Self> {
+        let &[k, n] = weight.shape().dims() else {
+            return Err(Error::Other("BF16 NZ packing requires a matrix".into()));
+        };
+        if weight.dtype() != DType::BF16
+            || weight.device() != Device::Npu(ctx.device_id())
+            || k == 0
+            || n == 0
+            || k % 16 != 0
+            || n % 16 != 0
+            || acl_tensor::is_in_session()
+        {
+            return Err(Error::Other(
+                "BF16 NZ packing requires an aligned device matrix outside a session".into(),
+            ));
+        }
+
+        let physical_dims = [(n / 16) as i64, (k / 16) as i64, 16, 16];
+        let storage = ctx.allocate_output(
+            Shape::new(vec![n / 16, k / 16, 16, 16]),
+            DType::BF16,
+        )?;
+        let packed = Self {
+            storage,
+            logical_shape: weight.shape().clone(),
+            physical_dims,
+        };
+        let src = AclTensor::from_device_with_storage(
+            device_ptr(weight)?,
+            weight.shape(),
+            DType::BF16,
+            &[k as i64, n as i64],
+        );
+        let dst = packed.descriptor()?;
+        acl_tensor::run_op(
+            |ws, exec| unsafe {
+                aclnn::aclnnNpuFormatCastGetWorkspaceSize(src.raw(), dst.raw(), ws, exec)
+            },
+            |ws, size, exec, stream| unsafe { aclnn::aclnnNpuFormatCast(ws, size, exec, stream) },
+            ctx.raw_stream(),
+            "aclnnNpuFormatCast",
+        )
+        .map_err(Error::Other)?;
+        ctx.inner().synchronize_stream().map_err(Error::Other)?;
+        Ok(packed)
+    }
+
+    pub fn logical_shape(&self) -> &Shape {
+        &self.logical_shape
+    }
+
+    pub fn storage_ptr(&self) -> usize {
+        self.storage
+            .storage()
+            .as_gpu()
+            .expect("NZ device weight")
+            .ptr()
+    }
+
+    fn descriptor(&self) -> Result<AclTensor> {
+        Ok(AclTensor::from_device_with_format(
+            device_ptr(&self.storage)?,
+            &self.logical_shape,
+            DType::BF16,
+            &self.physical_dims,
+            aclnn::aclFormat::ACL_FORMAT_FRACTAL_NZ,
+        ))
+    }
+}
+
+enum MatmulWeight<'a> {
+    Nd(&'a Tensor),
+    TransposedNd(&'a Tensor, Shape),
+    Nz(&'a Bf16NzWeight),
+}
+
+impl MatmulWeight<'_> {
+    fn shape(&self) -> &Shape {
+        match self {
+            Self::Nd(weight) => weight.shape(),
+            Self::TransposedNd(_, logical_shape) => logical_shape,
+            Self::Nz(weight) => weight.logical_shape(),
+        }
+    }
+}
+
+fn matmul_weight<'a>(
+    ctx: &AscendNewContext,
+    args: &GemmArgs<'a>,
+    geglu: bool,
+) -> Result<MatmulWeight<'a>> {
+    if !args.transpose_rhs {
+        return Ok(MatmulWeight::Nd(args.b));
+    }
+    let ([m, k], [n, physical_k]) = (args.a.shape().dims(), args.b.shape().dims()) else {
+        return Err(Error::Other("Transposed RHS GEMM requires matrices".into()));
+    };
+    let output_width = if geglu { *n / 2 } else { *n };
+    if k != physical_k
+        || (geglu && *n % 2 != 0)
+        || args.a.dtype() != DType::BF16
+        || args.b.dtype() != DType::BF16
+        || args.out.dtype() != DType::BF16
+        || [args.a, args.b, &*args.out]
+            .iter()
+            .any(|tensor| tensor.device() != Device::Npu(ctx.device_id()))
+        || args.out.shape().dims() != [*m, output_width]
+    {
+        return Err(Error::Other("Transposed RHS GEMM shape/dtype/device mismatch".into()));
+    }
+    Ok(MatmulWeight::TransposedNd(args.b, Shape::new(vec![*k, *n])))
+}
 
 /// Plain GEMM via `aclnnMatmul`.
 pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
-    match &args.quantization {
-        GemmQuantization::W8A8 {
-            row_scales,
-            channel_scales,
-        } => {
-            return gemm_w8a8(ctx, &args, row_scales, channel_scales);
-        }
-        GemmQuantization::None => {}
-        _ => {
-            return Err(Error::Other(
-                "Ascend GEMM quantization is unsupported".into(),
-            ))
-        }
-    }
-    if args.policy.impl_preference == GemmImpl::AclnnFusedMatmul {
-        return gemm_fused(ctx, args.a, args.b, None, FUSED_OP_NONE, args.out);
-    }
-    let stream = ctx.raw_stream();
-    let dtype = args.a.dtype();
-
-    let a_ptr = device_ptr(args.a)?;
-    let out_ptr = device_ptr(args.out)?;
-
-    let acl_a = crate::acl_tensor::AclTensor::from_device(a_ptr, args.a.shape(), dtype);
-    #[cfg(feature = "910b-fusions")]
-    let use_nz = args.b.dtype() == DType::BF16
-        && args.b.shape().dims().len() == 2
-        && args.b.shape().dims()[0] % 16 == 0
-        && args.b.shape().dims()[1] % 16 == 0
-        // iter_3: the [2048,1024] entry was dropped from this list -- on this 950PR the same
-        // M=50 GEMM ran faster on an ND (transposed) weight than on an NZ one.
-        // DiT shapes are judged empirically one at a time (see the iter_3 table in the run
-        // README): NZ is a win where the measured time approaches the weight-traffic floor and
-        // a loss where it doubles it.
-        && ((args.a.shape().dims()[0] >= 128 && args.b.shape().dims()[0] == 1152)
-            || (args.a.shape().dims()[0] == 50
-                && (args.b.shape().dims() == [1024, 8192]
-                    || args.b.shape().dims() == [4096, 1024])));
-    #[cfg(feature = "910b-fusions")]
-    let acl_b = if use_nz && args.weight_version.is_some() {
-        let d = args.b.shape().dims();
-        let w = nz_bf16_weight(ctx, args.b, args.weight_version.unwrap())?;
-        crate::acl_tensor::AclTensor::from_device_nz_bf16(device_ptr(&w)?, d[0], d[1])
-    } else {
-        weight_descriptor(ctx, args.b, args.weight_version)?
-    };
-    #[cfg(not(feature = "910b-fusions"))]
-    let acl_b = weight_descriptor(ctx, args.b, args.weight_version)?;
-    let acl_out = crate::acl_tensor::AclTensor::from_device(out_ptr, args.out.shape(), dtype);
-
-    crate::acl_tensor::run_op(
-        |ws, exec| unsafe {
-            crate::ffi::aclnn::aclnnMmGetWorkspaceSize(
-                acl_a.raw(),
-                acl_b.raw(),
-                acl_out.raw(),
-                0, // cube_math_type: 0 = default
-                ws,
-                exec,
-            )
-        },
-        |ws, ws_size, exec, s| unsafe { crate::ffi::aclnn::aclnnMm(ws, ws_size, exec, s) },
-        stream,
-        "aclnnMm",
-    )
-    .map_err(|e| Error::Other(format!("gemm: {e}")))?;
-
-    Ok(())
+    let weight = matmul_weight(ctx, &args, false)?;
+    matmul(ctx, args.a, weight, args.out)
 }
 
-/// GEMM followed by GeGLU; bounded 910B shapes use a single-output kernel.
-///
-/// The GEMM produces a [M, 2N] output, then GeGLU splits it into
-/// [M, N] = A * Gelu(B).
-pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()> {
-    let a = args.gemm.a.shape().dims();
-    let b = args.gemm.b.shape().dims();
-    if a.len() != 2
-        || b.len() != 2
-        || a.contains(&0)
-        || b.contains(&0)
-        || a[1] != b[0]
-        || b[1] % 2 != 0
-        || args.gemm.out.shape().dims() != [a[0], b[1] / 2]
-        || !matches!(args.gemm.out.dtype(), DType::BF16 | DType::F16)
+/// Plain BF16 GEMM with a prepacked FRACTAL_NZ right-hand operand.
+pub fn gemm_weight_nz(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    b: &Bf16NzWeight,
+    out: &mut Tensor,
+) -> Result<()> {
+    let a_dims = a.shape().dims();
+    let b_dims = b.logical_shape().dims();
+    if a.dtype() != DType::BF16
+        || out.dtype() != DType::BF16
+        || a.device() != b.storage.device()
+        || out.device() != b.storage.device()
+        || a.device() != Device::Npu(ctx.device_id())
+        || a_dims.len() != 2
+        || a_dims[1] != b_dims[0]
+        || out.shape().dims() != [a_dims[0], b_dims[1]]
     {
         return Err(Error::Other(
-            "GEMM GeGLU requires [M,K]@[K,2N] -> float [M,N]".into(),
+            "BF16 NZ GEMM shape/dtype/device mismatch".into(),
         ));
     }
-    validate_bindings(ctx, &[args.gemm.a, args.gemm.b], &[args.gemm.out])?;
-    let stream = ctx.raw_stream();
-    let dtype = args.gemm.out.dtype();
+    #[cfg(feature = "action-qkv-rope-910b")]
+    if a_dims == [951, 16384]
+        && b_dims == [16384, 2048]
+        && try_packed_gemm_910b(ctx, a, b, out, aclrtlaunch_apxinf_prefix_down_910b)?
+    {
+        return Ok(());
+    }
+    #[cfg(feature = "action-qkv-rope-910b")]
+    if a_dims == [50, 1024]
+        && b_dims == [1024, 2560]
+        && try_packed_gemm_910b(ctx, a, b, out, aclrtlaunch_apxinf_action_qkv_910b)?
+    {
+        return Ok(());
+    }
+    matmul(ctx, a, MatmulWeight::Nz(b), out)
+}
 
-    // GEMM output shape: [M, 2N] (gate + up concatenated)
-    let a_dims = args.gemm.a.shape().dims();
-    let b_dims = args.gemm.b.shape().dims();
+/// Whether the backend can use the fixed-shape packed action kernels on this device.
+pub fn action_weight_nz_supported(_ctx: &AscendNewContext) -> bool {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    {
+        _ctx.ensure_context();
+        super::supports_910b4_1_kernels()
+    }
+    #[cfg(not(feature = "action-qkv-rope-910b"))]
+    false
+}
+
+/// Run the fixed-shape action MLP with a packed BF16 GeGLU activation.
+pub fn try_action_mlp_weight_nz(
+    _ctx: &AscendNewContext,
+    _a: &Tensor,
+    _gate_up: &Bf16NzWeight,
+    _down: &Bf16NzWeight,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    return action_mlp_910b(_ctx, _a, _gate_up, _down);
+    #[cfg(not(feature = "action-qkv-rope-910b"))]
+    Ok(None)
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+fn action_mlp_910b(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    gate_up: &Bf16NzWeight,
+    down: &Bf16NzWeight,
+) -> Result<Option<Tensor>> {
+    extern "C" {
+        fn aclrtlaunch_apxinf_action_gate_up_packed_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            input: *mut c_void,
+            weight: *mut c_void,
+            output: *mut c_void,
+        ) -> u32;
+        fn aclrtlaunch_apxinf_action_geglu_nz_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            input: *mut c_void,
+            output: *mut c_void,
+        ) -> u32;
+        fn aclrtlaunch_apxinf_action_down_nz_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            input: *mut c_void,
+            weight: *mut c_void,
+            output: *mut c_void,
+        ) -> u32;
+    }
+
+    if a.shape().dims() != [50, 1024]
+        || gate_up.logical_shape().dims() != [1024, 8192]
+        || down.logical_shape().dims() != [4096, 1024]
+        || [a, &gate_up.storage, &down.storage].iter().any(|tensor| {
+            tensor.dtype() != DType::BF16 || tensor.device() != Device::Npu(ctx.device_id())
+        })
+        || !super::supports_910b4_1_kernels()
+    {
+        return Ok(None);
+    }
+
+    let a_ptr = device_ptr(a)?;
+    let weight_ptr = device_ptr(&gate_up.storage)?;
+    let down_ptr = device_ptr(&down.storage)?;
+    if [a_ptr, weight_ptr, down_ptr].iter().any(|ptr| *ptr == 0 || ptr % 32 != 0) {
+        return Ok(None);
+    }
+
+    let gate_up_out = ctx.allocate_output(Shape::new(vec![512, 64, 16]), DType::BF16)?;
+    let activation = ctx.allocate_output(Shape::new(vec![256, 4, 16, 16]), DType::BF16)?;
+    let out = ctx.allocate_output(Shape::new(vec![50, 1024]), DType::BF16)?;
+    let gate_up_ptr = device_ptr(&gate_up_out)? as *mut c_void;
+    let activation_ptr = device_ptr(&activation)? as *mut c_void;
+    let out_ptr = device_ptr(&out)? as *mut c_void;
+    let status = unsafe {
+        aclrtlaunch_apxinf_action_gate_up_packed_910b(
+            20,
+            ctx.raw_stream(),
+            a_ptr as *mut c_void,
+            weight_ptr as *mut c_void,
+            gate_up_ptr,
+        )
+    };
+    acl::check(status as i32, "BF16 packed action gate/up projection").map_err(Error::Other)?;
+    let status = unsafe {
+        aclrtlaunch_apxinf_action_geglu_nz_910b(40, ctx.raw_stream(), gate_up_ptr, activation_ptr)
+    };
+    acl::check(status as i32, "BF16 packed action GeGLU").map_err(Error::Other)?;
+    let status = unsafe {
+        aclrtlaunch_apxinf_action_down_nz_910b(
+            16,
+            ctx.raw_stream(),
+            activation_ptr,
+            down_ptr as *mut c_void,
+            out_ptr,
+        )
+    };
+    acl::check(status as i32, "BF16 packed action down projection").map_err(Error::Other)?;
+    if !acl_tensor::is_in_session() {
+        ctx.inner().synchronize_stream().map_err(Error::Other)?;
+    }
+    Ok(Some(out))
+}
+
+/// Pair the columns of a packed BF16 gate/up weight for the fixed prefix MLP.
+pub fn pack_prefix_gate_up_pairs(
+    _ctx: &AscendNewContext,
+    _weight: &Bf16NzWeight,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    {
+        _ctx.ensure_context();
+        if _weight.logical_shape().dims() != [2048, 32768]
+            || _weight.storage.device() != Device::Npu(_ctx.device_id())
+            || acl_tensor::is_in_session()
+            || !super::supports_910b4_1_kernels()
+        {
+            return Ok(None);
+        }
+        extern "C" {
+            fn aclrtlaunch_apxinf_prefix_pair_gate_up_910b(
+                blocks: u32,
+                stream: acl::aclrtStream,
+                source: *mut c_void,
+                paired: *mut c_void,
+            ) -> u32;
+        }
+        let paired = _ctx.allocate_output(
+            Shape::new(vec![2048, 2048, 16]),
+            DType::BF16,
+        )?;
+        let status = unsafe {
+            aclrtlaunch_apxinf_prefix_pair_gate_up_910b(
+                40,
+                _ctx.raw_stream(),
+                device_ptr(&_weight.storage)? as *mut c_void,
+                device_ptr(&paired)? as *mut c_void,
+            )
+        };
+        acl::check(status as i32, "pair BF16 prefix gate/up weights").map_err(Error::Other)?;
+        _ctx.inner().synchronize_stream().map_err(Error::Other)?;
+        Ok(Some(paired))
+    }
+    #[cfg(not(feature = "action-qkv-rope-910b"))]
+    Ok(None)
+}
+
+/// Run bias-free residual RMSNorm and the fixed-shape MLP with packed activations.
+pub fn try_prefix_residual_mlp_weight_nz(
+    _ctx: &AscendNewContext,
+    _input: &Tensor,
+    _residual: &Tensor,
+    _scale: &Tensor,
+    _eps: f32,
+    _gate_up: &Tensor,
+    _down: &Bf16NzWeight,
+) -> Result<Option<(Tensor, Tensor)>> {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    return prefix_mlp_910b(_ctx, _input, _residual, _scale, _eps, _gate_up, _down);
+    #[cfg(not(feature = "action-qkv-rope-910b"))]
+    Ok(None)
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+fn prefix_mlp_910b(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    residual: &Tensor,
+    scale: &Tensor,
+    eps: f32,
+    gate_up: &Tensor,
+    down: &Bf16NzWeight,
+) -> Result<Option<(Tensor, Tensor)>> {
+    extern "C" {
+        fn aclrtlaunch_apxinf_prefix_add_rms_norm_zn_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            input: *mut c_void,
+            residual: *mut c_void,
+            scale: *mut c_void,
+            hidden: *mut c_void,
+            packed: *mut c_void,
+            eps: f32,
+        ) -> u32;
+        fn aclrtlaunch_apxinf_prefix_gate_up_geglu_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            input: *mut c_void,
+            weight: *mut c_void,
+            scratch: *mut c_void,
+            output: *mut c_void,
+        ) -> u32;
+        fn aclrtlaunch_apxinf_prefix_down_packed_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            input: *mut c_void,
+            weight: *mut c_void,
+            output: *mut c_void,
+        ) -> u32;
+    }
+
+    if input.shape().dims() != [951, 2048]
+        || residual.shape() != input.shape()
+        || scale.shape().dims() != [2048]
+        || gate_up.shape().dims() != [2048, 2048, 16]
+        || down.logical_shape().dims() != [16384, 2048]
+        || [input, residual, scale, gate_up, &down.storage].iter().any(|tensor| {
+            tensor.dtype() != DType::BF16 || tensor.device() != Device::Npu(ctx.device_id())
+        })
+        || !super::supports_910b4_1_kernels()
+    {
+        return Ok(None);
+    }
+
+    let input_ptr = device_ptr(input)?;
+    let residual_ptr = device_ptr(residual)?;
+    let scale_ptr = device_ptr(scale)?;
+    let weight_ptr = device_ptr(gate_up)?;
+    let down_ptr = device_ptr(&down.storage)?;
+    if [input_ptr, residual_ptr, scale_ptr, weight_ptr, down_ptr].iter().any(|ptr| *ptr == 0 || ptr % 32 != 0) {
+        return Ok(None);
+    }
+
+    let hidden = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
+    let normalized = ctx.allocate_output(Shape::new(vec![128, 960, 16]), DType::BF16)?;
+    let hidden_ptr = device_ptr(&hidden)? as *mut c_void;
+    let normalized_ptr = device_ptr(&normalized)? as *mut c_void;
+    // Two physical staging tiles per Cube core, as defined in prefix_gate_up_layout.h.
+    let scratch = ctx.allocate_output(Shape::new(vec![20, 2, 160, 192]), DType::BF16)?;
+    let activated = ctx.allocate_output(Shape::new(vec![1024, 960, 16]), DType::BF16)?;
+    let out = ctx.allocate_output(Shape::new(vec![951, 2048]), DType::BF16)?;
+    let scratch_ptr = device_ptr(&scratch)? as *mut c_void;
+    let activation_ptr = device_ptr(&activated)? as *mut c_void;
+    let out_ptr = device_ptr(&out)? as *mut c_void;
+    let status = unsafe {
+        aclrtlaunch_apxinf_prefix_add_rms_norm_zn_910b(
+            40,
+            ctx.raw_stream(),
+            input_ptr as *mut c_void,
+            residual_ptr as *mut c_void,
+            scale_ptr as *mut c_void,
+            hidden_ptr,
+            normalized_ptr,
+            eps,
+        )
+    };
+    acl::check(status as i32, "BF16 prefix residual RMSNorm with zN output").map_err(Error::Other)?;
+    let status = unsafe {
+        aclrtlaunch_apxinf_prefix_gate_up_geglu_910b(
+            20,
+            ctx.raw_stream(),
+            normalized_ptr,
+            weight_ptr as *mut c_void,
+            scratch_ptr,
+            activation_ptr,
+        )
+    };
+    acl::check(status as i32, "BF16 prefix gate/up with GeGLU").map_err(Error::Other)?;
+    let status = unsafe {
+        aclrtlaunch_apxinf_prefix_down_packed_910b(
+            20,
+            ctx.raw_stream(),
+            activation_ptr,
+            down_ptr as *mut c_void,
+            out_ptr,
+        )
+    };
+    acl::check(status as i32, "BF16 packed prefix down projection").map_err(Error::Other)?;
+    if !acl_tensor::is_in_session() {
+        ctx.inner().synchronize_stream().map_err(Error::Other)?;
+    }
+    Ok(Some((hidden, out)))
+}
+
+/// Run both fixed-shape vision projections with an internal packed GELU activation.
+pub fn try_vision_mlp_weight_nz(
+    _ctx: &AscendNewContext,
+    _a: &Tensor,
+    _fc1: &Bf16NzWeight,
+    _bias: &Tensor,
+    _fc2: &Bf16NzWeight,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    return vision_mlp_910b(_ctx, _a, _fc1, _bias, _fc2);
+    #[cfg(not(feature = "action-qkv-rope-910b"))]
+    Ok(None)
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+fn vision_mlp_910b(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    fc1: &Bf16NzWeight,
+    bias: &Tensor,
+    fc2: &Bf16NzWeight,
+) -> Result<Option<Tensor>> {
+    const BLOCKS: u32 = 20;
+    extern "C" {
+        fn aclrtlaunch_apxinf_vision_fc1_gelu_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            a: *mut c_void,
+            b: *mut c_void,
+            bias: *mut c_void,
+            scratch: *mut c_void,
+            out: *mut c_void,
+        ) -> u32;
+        fn aclrtlaunch_apxinf_vision_fc2_nz_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            a: *mut c_void,
+            b: *mut c_void,
+            out: *mut c_void,
+        ) -> u32;
+    }
+
+    let inputs = [a, &fc1.storage, bias, &fc2.storage];
+    if a.shape().dims() != [768, 1152]
+        || fc1.logical_shape().dims() != [1152, 4304]
+        || fc2.logical_shape().dims() != [4304, 1152]
+        || bias.shape().dims() != [4304]
+        || inputs.iter().any(|t| {
+            t.dtype() != DType::BF16 || t.device() != Device::Npu(ctx.device_id())
+        })
+        || !super::supports_910b4_1_kernels()
+    {
+        return Ok(None);
+    }
+
+    let mut pointers = [0; 4];
+    for (tensor, pointer) in inputs.into_iter().zip(&mut pointers) {
+        *pointer = device_ptr(tensor)?;
+        if *pointer == 0 || *pointer % 32 != 0 {
+            return Ok(None);
+        }
+    }
+
+    let activation = ctx.allocate_output(Shape::new(vec![269, 48, 16, 16]), DType::BF16)?;
+    let out = ctx.allocate_output(Shape::new(vec![768, 1152]), DType::BF16)?;
+    let activation_ptr = device_ptr(&activation)? as *mut c_void;
+    let out_ptr = device_ptr(&out)? as *mut c_void;
+    // Two 128×256 BF16 staging slots per Cube core.
+    let scratch = ctx.allocate_output(
+        Shape::new(vec![BLOCKS as usize, 2, 128, 256]),
+        DType::BF16,
+    )?;
+    let status = unsafe {
+        aclrtlaunch_apxinf_vision_fc1_gelu_910b(
+            BLOCKS,
+            ctx.raw_stream(),
+            pointers[0] as *mut c_void,
+            pointers[1] as *mut c_void,
+            pointers[2] as *mut c_void,
+            device_ptr(&scratch)? as *mut c_void,
+            activation_ptr,
+        )
+    };
+    acl::check(status as i32, "BF16 packed GEMM bias GELU").map_err(Error::Other)?;
+    let status = unsafe {
+        aclrtlaunch_apxinf_vision_fc2_nz_910b(
+            BLOCKS,
+            ctx.raw_stream(),
+            activation_ptr,
+            pointers[3] as *mut c_void,
+            out_ptr,
+        )
+    };
+    acl::check(status as i32, "BF16 packed vision down projection").map_err(Error::Other)?;
+    if !acl_tensor::is_in_session() {
+        ctx.inner().synchronize_stream().map_err(Error::Other)?;
+    }
+    Ok(Some(out))
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+type PackedGemmLaunch =
+    unsafe extern "C" fn(u32, acl::aclrtStream, *mut c_void, *mut c_void, *mut c_void) -> u32;
+
+#[cfg(feature = "action-qkv-rope-910b")]
+fn try_packed_gemm_910b(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    b: &Bf16NzWeight,
+    out: &Tensor,
+    launch: PackedGemmLaunch,
+) -> Result<bool> {
+    let stream = ctx.raw_stream();
+    if !super::supports_910b4_1_kernels() {
+        return Ok(false);
+    }
+    let a_ptr = device_ptr(a)?;
+    let b_ptr = device_ptr(&b.storage)?;
+    let out_ptr = device_ptr(out)?;
+    let out_end = out_ptr + out.size_in_bytes();
+    if [a_ptr, b_ptr, out_ptr].iter().any(|ptr| *ptr == 0 || ptr % 32 != 0)
+        || (a_ptr < out_end && out_ptr < a_ptr + a.size_in_bytes())
+        || (b_ptr < out_end && out_ptr < b_ptr + b.storage.size_in_bytes())
+    {
+        return Ok(false);
+    }
+    let status = unsafe {
+        launch(
+            20,
+            stream,
+            a_ptr as *mut c_void,
+            b_ptr as *mut c_void,
+            out_ptr as *mut c_void,
+        )
+    };
+    acl::check(status as i32, "BF16 packed projection").map_err(Error::Other)?;
+    if !acl_tensor::is_in_session() {
+        ctx.inner().synchronize_stream().map_err(Error::Other)?;
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+extern "C" {
+    fn aclrtlaunch_apxinf_action_qkv_910b(
+        blocks: u32,
+        stream: acl::aclrtStream,
+        a: *mut c_void,
+        b: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_prefix_gate_up_910b(
+        blocks: u32,
+        stream: acl::aclrtStream,
+        a: *mut c_void,
+        b: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_prefix_down_910b(
+        blocks: u32,
+        stream: acl::aclrtStream,
+        a: *mut c_void,
+        b: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+}
+
+fn matmul(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    weight: MatmulWeight<'_>,
+    out: &Tensor,
+) -> Result<()> {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    if let MatmulWeight::Nz(b) = &weight {
+        if a.shape().dims() == [951, 2048]
+            && b.logical_shape().dims() == [2048, 32768]
+            && try_packed_gemm_910b(ctx, a, b, out, aclrtlaunch_apxinf_prefix_gate_up_910b)?
+        {
+            return Ok(());
+        }
+    }
+    let dtype = a.dtype();
+    let acl_a = AclTensor::from_device(device_ptr(a)?, a.shape(), dtype);
+    let acl_out = AclTensor::from_device(device_ptr(out)?, out.shape(), dtype);
+    type Plan = unsafe extern "C" fn(
+        *const aclnn::aclTensor,
+        *const aclnn::aclTensor,
+        *mut aclnn::aclTensor,
+        i8,
+        *mut u64,
+        *mut *mut aclnn::aclOpExecutor,
+    ) -> aclnn::aclnnStatus;
+    type Execute = unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        *mut aclnn::aclOpExecutor,
+        acl::aclrtStream,
+    ) -> aclnn::aclnnStatus;
+    let (acl_b, plan, execute, name): (_, Plan, Execute, _) = match weight {
+        MatmulWeight::Nd(b) => (
+            AclTensor::from_device(device_ptr(b)?, b.shape(), dtype),
+            aclnn::aclnnMatmulGetWorkspaceSize,
+            aclnn::aclnnMatmul,
+            "aclnnMatmul",
+        ),
+        MatmulWeight::TransposedNd(b, logical_shape) => {
+            let k = logical_shape.dims()[0] as i64;
+            let n = logical_shape.dims()[1] as i64;
+            (
+                AclTensor::from_device_strided(
+                    device_ptr(b)?,
+                    &[k, n],
+                    &[1, k],
+                    dtype,
+                    &[n, k],
+                    aclnn::aclFormat::ACL_FORMAT_ND,
+                ),
+                aclnn::aclnnMatmulGetWorkspaceSize,
+                aclnn::aclnnMatmul,
+                "aclnnMatmul (transposed RHS)",
+            )
+        }
+        MatmulWeight::Nz(b) => (
+            b.descriptor()?,
+            aclnn::aclnnMatmulWeightNzGetWorkspaceSize,
+            aclnn::aclnnMatmulWeightNz,
+            "aclnnMatmulWeightNz",
+        ),
+    };
+
+    acl_tensor::run_op(
+        |ws, exec| unsafe { plan(acl_a.raw(), acl_b.raw(), acl_out.raw(), 0, ws, exec) },
+        |ws, size, exec, stream| unsafe { execute(ws, size, exec, stream) },
+        ctx.raw_stream(),
+        name,
+    )
+    .map_err(Error::Other)
+}
+
+/// GEMM followed by GeGLU. The GEMM produces [M, 2N], then GeGLU reduces it to [M, N].
+pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()> {
+    let weight = matmul_weight(ctx, &args.gemm, true)?;
+    matmul_geglu(ctx, args.gemm.a, weight, args.gemm.out)
+}
+
+/// GEMM with prepacked NZ weights, followed by GeGLU.
+pub fn gemm_geglu_weight_nz(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    b: &Bf16NzWeight,
+    out: &mut Tensor,
+) -> Result<()> {
+    let a_dims = a.shape().dims();
+    let b_dims = b.logical_shape().dims();
+    if a.dtype() != DType::BF16
+        || out.dtype() != DType::BF16
+        || a.device() != b.storage.device()
+        || out.device() != b.storage.device()
+        || a.device() != Device::Npu(ctx.device_id())
+        || a_dims.len() != 2
+        || a_dims[1] != b_dims[0]
+        || out.shape().dims() != [a_dims[0], b_dims[1] / 2]
+    {
+        return Err(Error::Other(
+            "BF16 NZ GEMM+GeGLU shape/dtype/device mismatch".into(),
+        ));
+    }
+    matmul_geglu(ctx, a, MatmulWeight::Nz(b), out)
+}
+
+fn matmul_geglu(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    weight: MatmulWeight<'_>,
+    out: &Tensor,
+) -> Result<()> {
+    let stream = ctx.raw_stream();
+    let dtype = a.dtype();
+    let a_dims = a.shape().dims();
+    let b_dims = weight.shape().dims();
     let m = a_dims[a_dims.len() - 2];
     let n = b_dims[b_dims.len() - 1];
-    let gemm_out_shape = apxinf_core::Shape::new(vec![m, n]);
-    let geglu_out_shape = apxinf_core::Shape::new(vec![m, n / 2]);
-
-    // Allocate intermediate GEMM output [M, 2N]
+    let gemm_out_shape = Shape::new(vec![m, n]);
+    let geglu_out_shape = Shape::new(vec![m, n / 2]);
     let gemm_out = ctx.allocate_output(gemm_out_shape.clone(), dtype)?;
+    matmul(ctx, a, weight, &gemm_out)?;
 
-    let mut gemm_out = gemm_out;
-    let gemm_out_ptr = device_ptr(&gemm_out)?;
-    gemm(
-        ctx,
-        GemmArgs {
-            a: args.gemm.a,
-            b: args.gemm.b,
-            out: &mut gemm_out,
-            quantization: args.gemm.quantization,
-            alpha: args.gemm.alpha,
-            output_scale: args.gemm.output_scale,
-            policy: args.gemm.policy,
-            weight_version: args.gemm.weight_version,
-        },
-    )?;
-
-    #[cfg(feature = "910b-fusions")]
-    if super::fusions_910b::try_geglu(ctx, &gemm_out, args.gemm.out)? {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    if try_geglu_910b(ctx, &gemm_out, out)? {
         return Ok(());
     }
 
     // Run GeGLU: input [M, 2N] → out [M, N], out_gelu [M, N]
-    let out_ptr = device_ptr(args.gemm.out)?;
+    let out_ptr = device_ptr(out)?;
     // Allocate a throwaway out_gelu tensor (we only need the main output)
     let out_gelu = ctx.allocate_output(geglu_out_shape.clone(), dtype)?;
     let out_gelu_ptr = device_ptr(&out_gelu)?;
 
-    let acl_input = crate::acl_tensor::AclTensor::from_device(gemm_out_ptr, &gemm_out_shape, dtype);
+    let acl_input = AclTensor::from_device(device_ptr(&gemm_out)?, &gemm_out_shape, dtype);
     let acl_out = crate::acl_tensor::AclTensor::from_device(out_ptr, &geglu_out_shape, dtype);
-    let acl_out_gelu =
-        crate::acl_tensor::AclTensor::from_device(out_gelu_ptr, &geglu_out_shape, dtype);
+    let acl_out_gelu = crate::acl_tensor::AclTensor::from_device(out_gelu_ptr, &geglu_out_shape, dtype);
 
     crate::acl_tensor::run_op(
         |ws, exec| unsafe {
@@ -301,7 +898,9 @@ pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()>
                 exec,
             )
         },
-        |ws, ws_size, exec, s| unsafe { crate::ffi::aclnn::aclnnGeGlu(ws, ws_size, exec, s) },
+        |ws, ws_size, exec, s| unsafe {
+            crate::ffi::aclnn::aclnnGeGlu(ws, ws_size, exec, s)
+        },
         stream,
         "aclnnGeGlu",
     )
@@ -310,9 +909,62 @@ pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()>
     Ok(())
 }
 
+#[cfg(feature = "action-qkv-rope-910b")]
+fn try_geglu_910b(ctx: &AscendNewContext, input: &Tensor, out: &Tensor) -> Result<bool> {
+    let &[rows, width] = out.shape().dims() else {
+        return Ok(false);
+    };
+    if !matches!((rows, width), (50, 4096) | (951, 16384))
+        || input.shape().dims() != [rows, 2 * width]
+        || [input, out]
+            .iter()
+            .any(|t| t.dtype() != DType::BF16 || t.device() != Device::Npu(ctx.device_id()))
+        || !super::supports_910b4_1_kernels()
+    {
+        return Ok(false);
+    }
+    let input_ptr = device_ptr(input)?;
+    let out_ptr = device_ptr(out)?;
+    if [input_ptr, out_ptr].iter().any(|ptr| *ptr == 0 || ptr % 32 != 0)
+        || (input_ptr < out_ptr + out.size_in_bytes()
+            && out_ptr < input_ptr + input.size_in_bytes())
+    {
+        return Ok(false);
+    }
+    let stream = ctx.raw_stream();
+    let status = unsafe {
+        aclrtlaunch_apxinf_geglu_910b(
+            40,
+            stream,
+            input_ptr as *mut c_void,
+            out_ptr as *mut c_void,
+            rows as u32,
+            width as u32,
+        )
+    };
+    acl::check(status as i32, "BF16 GeGLU").map_err(Error::Other)?;
+    if !acl_tensor::is_in_session() {
+        let status = unsafe { acl::aclrtSynchronizeStream(stream) };
+        acl::check(status, "synchronize BF16 GeGLU").map_err(Error::Other)?;
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+extern "C" {
+    fn aclrtlaunch_apxinf_geglu_910b(
+        blocks: u32,
+        stream: acl::aclrtStream,
+        input: *mut c_void,
+        output: *mut c_void,
+        rows: u32,
+        width: u32,
+    ) -> u32;
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────
 
-pub(super) fn device_ptr(tensor: &Tensor) -> Result<usize> {
+fn device_ptr(tensor: &Tensor) -> Result<usize> {
     match tensor.storage() {
         apxinf_core::Storage::Gpu { handle, .. } => Ok(handle.ptr()),
         _ => Err(Error::Other(format!(
@@ -320,776 +972,4 @@ pub(super) fn device_ptr(tensor: &Tensor) -> Result<usize> {
             tensor.device()
         ))),
     }
-}
-
-/// Prepare a physical [N,K] copy once for explicitly immutable weights.
-/// Source storage is retained so a cached pointer cannot be recycled; packing
-/// is standalone storage and must finish during warmup, before capture.
-#[cfg(feature = "910b-fusions")]
-fn transposed_weight(
-    ctx: &AscendNewContext,
-    weight: &Tensor,
-    version: WeightVersion,
-) -> Result<Tensor> {
-    let dims = weight.shape().dims();
-    let (k, n) = (dims[0], dims[1]);
-    let key = (device_ptr(weight)?, version.get(), k, n);
-    if let Some((_, packed)) = ctx.packed_weights.borrow().get(&key) {
-        return Ok(packed.clone());
-    }
-    if crate::capture_active() {
-        return Err(Error::Other(
-            "immutable weight must be packed before graph capture".into(),
-        ));
-    }
-    let buffer =
-        crate::l3::buffer::AscendBuffer::alloc_zeros(weight.size_in_bytes(), ctx.device_id())?;
-    let mut packed =
-        ctx.retain_output(&buffer.as_tensor(apxinf_core::Shape::new(vec![n, k]), weight.dtype())?)?;
-    super::shape_ops::transpose(ctx, weight, &[1, 0], &mut packed)?;
-    ctx.packed_weights
-        .borrow_mut()
-        .insert(key, (weight.clone(), packed.clone()));
-    Ok(packed)
-}
-
-#[cfg(feature = "910b-fusions")]
-fn nz_weight(ctx: &AscendNewContext, weight: &Tensor, version: WeightVersion) -> Result<Tensor> {
-    let dims = weight.shape().dims();
-    let (k, n) = (dims[0], dims[1]);
-    let key = (device_ptr(weight)?, version.get(), k, n);
-    if let Some((_, packed)) = ctx.nz_weights.borrow().get(&key) {
-        return Ok(packed.clone());
-    }
-    if crate::capture_active() {
-        return Err(Error::Other(
-            "NZ weights must be prepared before capture".into(),
-        ));
-    }
-    let buffer =
-        crate::l3::buffer::AscendBuffer::alloc_zeros(weight.size_in_bytes(), ctx.device_id())?;
-    let mut packed = ctx.retain_output(&buffer.as_tensor(
-        apxinf_core::Shape::new(vec![n / 32, k / 16, 16, 32]),
-        DType::I8,
-    )?)?;
-    let input = weight.reshape(vec![k / 16, 16, n / 32, 32])?;
-    super::shape_ops::transpose(ctx, &input, &[2, 0, 1, 3], &mut packed)?;
-    ctx.nz_weights
-        .borrow_mut()
-        .insert(key, (weight.clone(), packed.clone()));
-    Ok(packed)
-}
-
-#[cfg(feature = "910b-fusions")]
-fn nz_bf16_weight(
-    ctx: &AscendNewContext,
-    weight: &Tensor,
-    version: WeightVersion,
-) -> Result<Tensor> {
-    let dims = weight.shape().dims();
-    let (k, n) = (dims[0], dims[1]);
-    let key = (device_ptr(weight)?, version.get(), k, n);
-    if let Some((_, w)) = ctx.nz_weights.borrow().get(&key) {
-        return Ok(w.clone());
-    }
-    if crate::capture_active() {
-        return Err(Error::Other("BF16 NZ must prepare before capture".into()));
-    }
-    let buffer =
-        crate::l3::buffer::AscendBuffer::alloc_zeros(weight.size_in_bytes(), ctx.device_id())?;
-    let mut packed = ctx.retain_output(&buffer.as_tensor(
-        apxinf_core::Shape::new(vec![n / 16, k / 16, 16, 16]),
-        DType::BF16,
-    )?)?;
-    let input = weight.reshape(vec![k / 16, 16, n / 16, 16])?;
-    super::shape_ops::transpose(ctx, &input, &[2, 0, 1, 3], &mut packed)?;
-    ctx.nz_weights
-        .borrow_mut()
-        .insert(key, (weight.clone(), packed.clone()));
-    Ok(packed)
-}
-/// BF16 immutable weights use physical [N,K], logical [K,N] descriptors.
-/// Callers must change the version whenever immutable contents change.
-fn weight_descriptor(
-    ctx: &AscendNewContext,
-    weight: &Tensor,
-    version: Option<WeightVersion>,
-) -> Result<crate::acl_tensor::AclTensor> {
-    // Large down projections favor ND on 910B: physical transpose selects
-    // a slower tiling. Keep logical weights and quantization unchanged.
-    #[cfg(feature = "910b-fusions")]
-    if weight.dtype() == DType::BF16 && weight.shape().dims() == [16384, 2048] {
-        return Ok(crate::acl_tensor::AclTensor::from_device(
-            device_ptr(weight)?, weight.shape(), weight.dtype(),
-        ));
-    }
-    #[cfg(feature = "910b-fusions")]
-    if let Some(version) =
-        version.filter(|_| weight.dtype() == DType::BF16 && weight.shape().dims().len() == 2)
-    {
-        let dims = weight.shape().dims();
-        let packed = transposed_weight(ctx, weight, version)?;
-        return Ok(crate::acl_tensor::AclTensor::from_device_transposed_2d(
-            device_ptr(&packed)?,
-            dims[0],
-            dims[1],
-            weight.dtype(),
-        ));
-    }
-    let _ = (ctx, version);
-    Ok(crate::acl_tensor::AclTensor::from_device(
-        device_ptr(weight)?,
-        weight.shape(),
-        weight.dtype(),
-    ))
-}
-
-/// Dynamic symmetric quantization on the last dimension, with CANN's
-/// per-token rounding/zero-row semantics. Output codes are I8 and scales F32.
-/// Both outputs use caller-owned storage and can be prepared/captured.
-pub fn dynamic_quantize(
-    ctx: &AscendNewContext,
-    input: &Tensor,
-    codes: &mut Tensor,
-    scales: &mut Tensor,
-) -> Result<()> {
-    let dims = input.shape().dims();
-    if dims.len() != 2
-        || dims.contains(&0)
-        || !matches!(input.dtype(), DType::BF16 | DType::F16)
-        || codes.dtype() != DType::I8
-        || codes.shape() != input.shape()
-        || scales.dtype() != DType::F32
-        || scales.shape().dims() != [dims[0]]
-    {
-        return Err(Error::Other(
-            "dynamic_quantize expects float [M,K], I8 [M,K], F32 [M]".into(),
-        ));
-    }
-    validate_bindings(ctx, &[input], &[codes, scales])?;
-    let x =
-        crate::acl_tensor::AclTensor::from_device(device_ptr(input)?, input.shape(), input.dtype());
-    let y =
-        crate::acl_tensor::AclTensor::from_device(device_ptr(codes)?, codes.shape(), codes.dtype());
-    let scale = crate::acl_tensor::AclTensor::from_device(
-        device_ptr(scales)?,
-        scales.shape(),
-        scales.dtype(),
-    );
-    crate::acl_tensor::run_op(
-        |ws, exec| unsafe {
-            crate::ffi::aclnn::aclnnDynamicQuantGetWorkspaceSize(
-                x.raw(),
-                std::ptr::null(),
-                y.raw(),
-                scale.raw(),
-                ws,
-                exec,
-            )
-        },
-        |ws, size, exec, stream| unsafe {
-            crate::ffi::aclnn::aclnnDynamicQuant(ws, size, exec, stream)
-        },
-        ctx.raw_stream(),
-        "aclnnDynamicQuant",
-    )
-    .map_err(|e| Error::Other(format!("dynamic_quantize: {e}")))
-}
-
-fn gemm_w8a8(
-    ctx: &AscendNewContext,
-    args: &GemmArgs<'_>,
-    rows: &Tensor,
-    channels: &Tensor,
-) -> Result<()> {
-    let a = args.a.shape().dims();
-    let b = args.b.shape().dims();
-    if a.len() != 2
-        || b.len() != 2
-        || a.contains(&0)
-        || b.contains(&0)
-        || a[1] != b[0]
-        || args.a.dtype() != DType::I8
-        || args.b.dtype() != DType::I8
-        || !matches!(args.out.dtype(), DType::BF16 | DType::F16)
-        || args.out.shape().dims() != [a[0], b[1]]
-        || rows.dtype() != DType::F32
-        || rows.shape().dims() != [a[0]]
-        || channels.dtype() != DType::F32
-        || channels.shape().dims() != [b[1]]
-        || args.alpha != 1.0
-        || args.output_scale != 1.0
-    {
-        return Err(Error::Other("W8A8 GEMM requires I8 [M,K]@[K,N], F32 row/channel scales, float [M,N], unit alpha/output_scale".into()));
-    }
-    validate_bindings(ctx, &[args.a, args.b, rows, channels], &[args.out])?;
-    let desc = |t: &Tensor| -> Result<crate::acl_tensor::AclTensor> {
-        Ok(crate::acl_tensor::AclTensor::from_device(
-            device_ptr(t)?,
-            t.shape(),
-            t.dtype(),
-        ))
-    };
-    #[cfg(feature = "910b-fusions")]
-    let packed = if let Some(version) = args
-        .weight_version
-        .filter(|_| a[0] >= 128 && b[0] % 16 == 0 && b[1] % 32 == 0)
-    {
-        Some(nz_weight(ctx, args.b, version)?)
-    } else {
-        None
-    };
-    #[cfg(feature = "910b-fusions")]
-    let b_descriptor = if let Some(weight) = &packed {
-        crate::acl_tensor::AclTensor::from_device_nz_i8(device_ptr(weight)?, b[0], b[1])
-    } else {
-        desc(args.b)?
-    };
-    #[cfg(not(feature = "910b-fusions"))]
-    let b_descriptor = desc(args.b)?;
-    let (a, b, row, channel, out) = (
-        desc(args.a)?,
-        b_descriptor,
-        desc(rows)?,
-        desc(channels)?,
-        desc(args.out)?,
-    );
-    crate::acl_tensor::run_op(
-        |ws, exec| unsafe {
-            crate::ffi::aclnn::aclnnQuantMatmulV4GetWorkspaceSize(
-                a.raw(),
-                b.raw(),
-                channel.raw(),
-                std::ptr::null(),
-                row.raw(),
-                std::ptr::null(),
-                false,
-                false,
-                out.raw(),
-                ws,
-                exec,
-            )
-        },
-        |ws, size, exec, stream| unsafe {
-            crate::ffi::aclnn::aclnnQuantMatmulV4(ws, size, exec, stream)
-        },
-        ctx.raw_stream(),
-        "aclnnQuantMatmulV4",
-    )
-    .map_err(|e| Error::Other(format!("gemm W8A8: {e}")))
-}
-
-fn validate_bindings(
-    ctx: &AscendNewContext,
-    inputs: &[&Tensor],
-    outputs: &[&Tensor],
-) -> Result<()> {
-    for t in inputs.iter().chain(outputs) {
-        if t.device() != Device::Npu(ctx.device_id()) {
-            return Err(Error::Other(
-                "quantization bindings must be on the context's NPU".into(),
-            ));
-        }
-    }
-    for (i, out) in outputs.iter().enumerate() {
-        let start = device_ptr(out)?;
-        let end = start
-            .checked_add(out.size_in_bytes())
-            .ok_or_else(|| Error::Other("tensor address overflow".into()))?;
-        for other in inputs.iter().chain(outputs[..i].iter()) {
-            let other_start = device_ptr(other)?;
-            let other_end = other_start
-                .checked_add(other.size_in_bytes())
-                .ok_or_else(|| Error::Other("tensor address overflow".into()))?;
-            if start < other_end && other_start < end {
-                return Err(Error::Other(
-                    "quantization outputs may not alias inputs or each other".into(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod int8_tests {
-    use super::*;
-    use crate::l3::{graph, transfers, workspace::ExecutionSession};
-
-    #[test]
-    #[ignore = "requires an Ascend NPU"]
-    fn w8a8_reference_and_changed_input_graph_replay() {
-        let ctx = AscendNewContext::new(0).unwrap();
-        for (m, k, n) in [(1, 32, 64), (17, 1024, 64), (512, 32, 64), (695, 32, 64)] {
-            let mut x = vec![half::bf16::ZERO; m * k];
-            for row in 0..m {
-                for col in 0..k {
-                    let value = if row == 0 && m > 1 {
-                        0
-                    } else if col == 0 {
-                        127
-                    } else if col == 1 {
-                        -127
-                    } else {
-                        ((row + col) % 255) as i32 - 127
-                    };
-                    x[row * k + col] = half::bf16::from_f32(value as f32);
-                }
-            }
-            let w = (0..k * n).map(|i| ((i % 15) as i8) - 7).collect::<Vec<_>>();
-            let scale = (0..n).map(|i| (i + 1) as f32 * 0.002).collect::<Vec<_>>();
-            let host = Tensor::from_bf16(vec![m, k], &x).unwrap();
-            let input = transfers::to_npu(&host, 0).unwrap();
-            let weight = transfers::to_npu(&Tensor::from_i8(vec![k, n], &w).unwrap(), 0).unwrap();
-            let channels =
-                transfers::to_npu(&Tensor::from_f32(vec![n], &scale).unwrap(), 0).unwrap();
-            let mut codes = ctx
-                .allocate_output(input.shape().clone(), DType::I8)
-                .unwrap();
-            let mut rows = ctx
-                .allocate_output(apxinf_core::Shape::new(vec![m]), DType::F32)
-                .unwrap();
-            let mut out = ctx
-                .allocate_output(apxinf_core::Shape::new(vec![m, n]), DType::BF16)
-                .unwrap();
-            let mut operation = || {
-                dynamic_quantize(&ctx, &input, &mut codes, &mut rows)?;
-                let mut args = GemmArgs::new(&codes, &weight, &mut out);
-                args.quantization = GemmQuantization::W8A8 {
-                    row_scales: &rows,
-                    channel_scales: &channels,
-                };
-                gemm(&ctx, args)
-            };
-            let session = ExecutionSession::with_capacity(64 * 1024 * 1024, 0).unwrap();
-            crate::l3::workspace::prepare_with_session(&session, &mut operation).unwrap();
-            ctx.synchronize().unwrap();
-            let eager = transfers::to_cpu(&out).unwrap().to_f32_vec().unwrap();
-            let mut expected = vec![0.; m * n];
-            for row in 0..m {
-                for col in 0..n {
-                    let acc: i32 = (0..k)
-                        .map(|j| x[row * k + j].to_f32() as i32 * w[j * n + col] as i32)
-                        .sum();
-                    expected[row * n + col] =
-                        half::bf16::from_f32(acc as f32 * scale[col]).to_f32();
-                }
-            }
-            for (actual, expected) in eager.iter().zip(&expected) {
-                assert!(
-                    (actual - expected).abs() <= 0.01 + 0.01 * expected.abs(),
-                    "{actual} vs {expected}"
-                );
-            }
-            // Recreate closure to end mutable borrows before reading output.
-            let (captured, ()) = graph::capture(&ctx, &session, || {
-                dynamic_quantize(&ctx, &input, &mut codes, &mut rows)?;
-                let mut args = GemmArgs::new(&codes, &weight, &mut out);
-                args.quantization = GemmQuantization::W8A8 {
-                    row_scales: &rows,
-                    channel_scales: &channels,
-                };
-                gemm(&ctx, args)
-            })
-            .unwrap();
-            captured.replay().unwrap();
-            ctx.synchronize().unwrap();
-            assert_eq!(
-                transfers::to_cpu(&out).unwrap().to_f32_vec().unwrap(),
-                eager
-            );
-            let negated = x
-                .iter()
-                .map(|v| half::bf16::from_f32(-v.to_f32()))
-                .collect::<Vec<_>>();
-            transfers::copy_cpu_to_npu(&Tensor::from_bf16(vec![m, k], &negated).unwrap(), &input)
-                .unwrap();
-            captured.replay().unwrap();
-            ctx.synchronize().unwrap();
-            let changed = transfers::to_cpu(&out).unwrap().to_f32_vec().unwrap();
-            for (actual, old) in changed.iter().zip(&eager) {
-                assert_eq!(*actual, -old);
-            }
-            let mut alias = input.clone();
-            assert!(dynamic_quantize(&ctx, &input, &mut alias, &mut rows).is_err());
-            let mut bad = GemmArgs::new(&codes, &weight, &mut out);
-            bad.quantization = GemmQuantization::W8A8 {
-                row_scales: &channels,
-                channel_scales: &channels,
-            };
-            assert!(gemm(&ctx, bad).is_err());
-            drop(captured);
-        }
-        #[cfg(feature = "910b-fusions")]
-        {
-            check_immutable_w8a8_packing_reference_replay_and_version(&ctx);
-            check_bf16_nz_reference_replay(&ctx);
-        }
-    }
-    #[cfg(feature = "910b-fusions")]
-    fn check_bf16_nz_reference_replay(ctx: &AscendNewContext) {
-        for (m, k, n) in [
-            (50, 2048, 1024),
-            (128, 1152, 1152),
-            (768, 1152, 3456),
-            (768, 1152, 4304),
-        ] {
-            let values = (0..m * k)
-                .map(|i| half::bf16::from_f32((i % 7) as f32 - 3.))
-                .collect::<Vec<_>>();
-            let weights = (0..k * n)
-                .map(|i| half::bf16::from_f32((i % 5) as f32 - 2.))
-                .collect::<Vec<_>>();
-            let input =
-                transfers::to_npu(&Tensor::from_bf16(vec![m, k], &values).unwrap(), 0).unwrap();
-            let weight =
-                transfers::to_npu(&Tensor::from_bf16(vec![k, n], &weights).unwrap(), 0).unwrap();
-            let mut out = ctx
-                .allocate_output(apxinf_core::Shape::new(vec![m, n]), DType::BF16)
-                .unwrap();
-            let session = ExecutionSession::with_capacity(128 * 1024 * 1024, 0).unwrap();
-            let snapshot = out.clone();
-            let mut operation = || {
-                gemm(
-                    ctx,
-                    GemmArgs::new(&input, &weight, &mut out)
-                        .with_immutable_weight(WeightVersion::new(1)),
-                )
-            };
-            crate::l3::workspace::prepare_with_session(&session, &mut operation).unwrap();
-            ctx.synchronize().unwrap();
-            let eager = transfers::to_cpu(&snapshot).unwrap().to_f32_vec().unwrap();
-            for row in [0, m / 2, m - 1] {
-                for col in [0, n / 2, n - 1] {
-                    let acc: f32 = (0..k)
-                        .map(|j| values[row * k + j].to_f32() * weights[j * n + col].to_f32())
-                        .sum();
-                    assert_eq!(eager[row * n + col], half::bf16::from_f32(acc).to_f32());
-                }
-            }
-            let (graph, ()) = graph::capture(ctx, &session, || {
-                crate::l3::workspace::with_session(&session, &mut operation)
-            })
-            .unwrap();
-            graph.replay().unwrap();
-            ctx.synchronize().unwrap();
-            assert_eq!(
-                eager,
-                transfers::to_cpu(&snapshot).unwrap().to_f32_vec().unwrap()
-            );
-        }
-    }
-    #[cfg(feature = "910b-fusions")]
-    fn check_immutable_w8a8_packing_reference_replay_and_version(ctx: &AscendNewContext) {
-        for (m, k, n) in [
-            (17, 2048, 2048),
-            (128, 2048, 2048),
-            (183, 2048, 2048),
-            (512, 2048, 2048),
-            (695, 2048, 2048),
-            (951, 2048, 2048),
-            (768, 4304, 1152),
-            (128, 16384, 2048),
-        ] {
-            let values = (0..m * k)
-                .map(|i| {
-                    half::bf16::from_f32(if i % k == 0 {
-                        127.
-                    } else {
-                        (i % 255) as f32 - 127.
-                    })
-                })
-                .collect::<Vec<_>>();
-            let weights = (0..k * n).map(|i| (i % 15) as i8 - 7).collect::<Vec<_>>();
-            let scales = (0..n)
-                .map(|i| (i % 8 + 1) as f32 / 1024.)
-                .collect::<Vec<_>>();
-            let input =
-                transfers::to_npu(&Tensor::from_bf16(vec![m, k], &values).unwrap(), 0).unwrap();
-            let weight =
-                transfers::to_npu(&Tensor::from_i8(vec![k, n], &weights).unwrap(), 0).unwrap();
-            let channels =
-                transfers::to_npu(&Tensor::from_f32(vec![n], &scales).unwrap(), 0).unwrap();
-            let mut codes = ctx
-                .allocate_output(input.shape().clone(), DType::I8)
-                .unwrap();
-            let mut rows = ctx
-                .allocate_output(apxinf_core::Shape::new(vec![m]), DType::F32)
-                .unwrap();
-            let mut baseline = ctx
-                .allocate_output(apxinf_core::Shape::new(vec![m, n]), DType::BF16)
-                .unwrap();
-            let mut out = ctx
-                .allocate_output(baseline.shape().clone(), DType::BF16)
-                .unwrap();
-            dynamic_quantize(&ctx, &input, &mut codes, &mut rows).unwrap();
-            let mut args = GemmArgs::new(&codes, &weight, &mut baseline);
-            args.quantization = GemmQuantization::W8A8 {
-                row_scales: &rows,
-                channel_scales: &channels,
-            };
-            gemm(&ctx, args).unwrap();
-            let session = ExecutionSession::with_capacity(128 * 1024 * 1024, 0).unwrap();
-            let mut operation = || {
-                dynamic_quantize(&ctx, &input, &mut codes, &mut rows)?;
-                let mut args = GemmArgs::new(&codes, &weight, &mut out)
-                    .with_immutable_weight(WeightVersion::new(1));
-                args.quantization = GemmQuantization::W8A8 {
-                    row_scales: &rows,
-                    channel_scales: &channels,
-                };
-                gemm(&ctx, args)
-            };
-            crate::l3::workspace::prepare_with_session(&session, &mut operation).unwrap();
-            ctx.synchronize().unwrap();
-            let eager = transfers::to_cpu(&out).unwrap().to_f32_vec().unwrap();
-            let original = transfers::to_cpu(&baseline).unwrap().to_f32_vec().unwrap();
-            if m >= 128 {
-                let physical = nz_weight(&ctx, &weight, WeightVersion::new(1)).unwrap();
-                let host_physical = transfers::to_cpu(&physical).unwrap();
-                let bytes = host_physical.as_i8().unwrap();
-                for j in 0..k {
-                    for col in [0, 1, 17, n / 2, n - 1] {
-                        assert_eq!(
-                            bytes
-                                [((col / 32) * (k / 16) + j / 16) * 512 + (j % 16) * 32 + col % 32],
-                            weights[j * n + col],
-                            "physical packing mismatch j={j} col={col}"
-                        );
-                    }
-                }
-            }
-            let cpu_codes = transfers::to_cpu(&codes).unwrap();
-            assert!(
-                cpu_codes
-                    .as_i8()
-                    .unwrap()
-                    .iter()
-                    .zip(&values)
-                    .all(|(q, x)| *q == x.to_f32() as i8),
-                "activation codes mismatch"
-            );
-            assert!(
-                transfers::to_cpu(&rows)
-                    .unwrap()
-                    .to_f32_vec()
-                    .unwrap()
-                    .iter()
-                    .all(|s| *s == 1.),
-                "activation scales mismatch"
-            );
-            assert!(eager == original, "ND/packed mismatch m={m} k={k} n={n}");
-            for row in 0..m {
-                for col in [0, 1, 17, n / 2, n - 1] {
-                    let acc: i32 = (0..k)
-                        .map(|j| values[row * k + j].to_f32() as i32 * weights[j * n + col] as i32)
-                        .sum();
-                    let expected = half::bf16::from_f32(acc as f32 * scales[col]).to_f32();
-                    assert_eq!(
-                        eager[row * n + col],
-                        expected,
-                        "m={m} k={k} row={row} col={col}"
-                    );
-                }
-            }
-            let (captured, ()) = graph::capture(&ctx, &session, || {
-                dynamic_quantize(&ctx, &input, &mut codes, &mut rows)?;
-                let mut args = GemmArgs::new(&codes, &weight, &mut out)
-                    .with_immutable_weight(WeightVersion::new(1));
-                args.quantization = GemmQuantization::W8A8 {
-                    row_scales: &rows,
-                    channel_scales: &channels,
-                };
-                gemm(&ctx, args)
-            })
-            .unwrap();
-            captured.replay().unwrap();
-            ctx.synchronize().unwrap();
-            assert_eq!(
-                transfers::to_cpu(&out).unwrap().to_f32_vec().unwrap(),
-                eager
-            );
-            let negative = values
-                .iter()
-                .map(|x| half::bf16::from_f32(-x.to_f32()))
-                .collect::<Vec<_>>();
-            transfers::copy_cpu_to_npu(&Tensor::from_bf16(vec![m, k], &negative).unwrap(), &input)
-                .unwrap();
-            captured.replay().unwrap();
-            ctx.synchronize().unwrap();
-            assert_eq!(
-                transfers::to_cpu(&out).unwrap().to_f32_vec().unwrap(),
-                eager.iter().map(|x| -*x).collect::<Vec<_>>()
-            );
-            drop(captured);
-            let negative = weights.iter().map(|x| -*x).collect::<Vec<_>>();
-            transfers::copy_cpu_to_npu(&Tensor::from_i8(vec![k, n], &negative).unwrap(), &weight)
-                .unwrap();
-            // A version change prepares another standalone physical copy; no
-            // graph/cache entry is allowed to silently reuse stale contents.
-            let mut args = GemmArgs::new(&codes, &weight, &mut out)
-                .with_immutable_weight(WeightVersion::new(2));
-            args.quantization = GemmQuantization::W8A8 {
-                row_scales: &rows,
-                channel_scales: &channels,
-            };
-            gemm(&ctx, args).unwrap();
-            ctx.synchronize().unwrap();
-            assert_eq!(
-                transfers::to_cpu(&out).unwrap().to_f32_vec().unwrap(),
-                eager
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "requires an Ascend NPU"]
-    fn retained_arena_and_overflow_outputs_outlive_session_and_context() {
-        for capacity in [1024, 1] {
-            let ctx = AscendNewContext::new(0).unwrap();
-            let session = ExecutionSession::with_capacity(capacity, 0).unwrap();
-            let out = crate::l3::workspace::with_session(&session, || {
-                ctx.allocate_output(apxinf_core::Shape::new(vec![3]), DType::F32)
-            })
-            .unwrap();
-            transfers::copy_cpu_to_npu(&Tensor::from_f32(vec![3], &[1., -2., 3.]).unwrap(), &out)
-                .unwrap();
-            ctx.synchronize().unwrap();
-            drop(session);
-            drop(ctx);
-            // A consumer thread restores the context retained with the tensor.
-            std::thread::spawn(move || {
-                assert_eq!(
-                    transfers::to_cpu(&out).unwrap().as_f32().unwrap(),
-                    &[1., -2., 3.]
-                );
-            })
-            .join()
-            .unwrap();
-        }
-    }
-}
-
-pub fn gemm_bias(ctx: &AscendNewContext, args: GemmBiasArgs<'_>) -> Result<()> {
-    match args.gemm.policy.impl_preference {
-        GemmImpl::AclnnMatmul => {
-            gemm_matmul(ctx, args.gemm.a, args.gemm.b, args.gemm.out)?;
-            // out += bias via aclnnAdd
-            let stream = ctx.raw_stream();
-            let dtype = args.gemm.out.dtype();
-            let acl_out = crate::acl_tensor::AclTensor::from_device(
-                device_ptr(args.gemm.out)?,
-                args.gemm.out.shape(),
-                dtype,
-            );
-            let acl_bias = crate::acl_tensor::AclTensor::from_device(
-                device_ptr(args.bias)?,
-                args.bias.shape(),
-                dtype,
-            );
-            let acl_alpha = crate::acl_tensor::AclScalar::f32(1.0);
-            crate::acl_tensor::run_op(
-                |ws, exec| unsafe {
-                    crate::ffi::aclnn::aclnnAddGetWorkspaceSize(
-                        acl_out.raw(),
-                        acl_bias.raw(),
-                        acl_alpha.raw(),
-                        acl_out.raw(),
-                        ws,
-                        exec,
-                    )
-                },
-                |ws, ws_size, exec, s| unsafe {
-                    crate::ffi::aclnn::aclnnAdd(ws, ws_size, exec, s)
-                },
-                stream,
-                "aclnnAdd (gemm_bias)",
-            )
-            .map_err(|e| Error::Other(format!("gemm_bias add: {e}")))
-        }
-        GemmImpl::AclnnFusedMatmul => {
-            gemm_fused(ctx, args.gemm.a, args.gemm.b, Some(args.bias), FUSED_OP_NONE, args.gemm.out)
-        }
-    }
-}
-
-
-/// `aclnnMatmul` core: `out = a @ b` (no bias, no activation).
-fn gemm_matmul(
-    ctx: &AscendNewContext,
-    a: &Tensor,
-    b: &Tensor,
-    out: &mut Tensor,
-) -> Result<()> {
-    let stream = ctx.raw_stream();
-    let dtype = a.dtype();
-
-    let acl_a = crate::acl_tensor::AclTensor::from_device(device_ptr(a)?, a.shape(), dtype);
-    let acl_b = crate::acl_tensor::AclTensor::from_device(device_ptr(b)?, b.shape(), dtype);
-    let acl_out = crate::acl_tensor::AclTensor::from_device(device_ptr(out)?, out.shape(), dtype);
-
-    crate::acl_tensor::run_op(
-        |ws, exec| unsafe {
-            crate::ffi::aclnn::aclnnMatmulGetWorkspaceSize(
-                acl_a.raw(),
-                acl_b.raw(),
-                acl_out.raw(),
-                0, // cube_math_type: 0 = default
-                ws,
-                exec,
-            )
-        },
-        |ws, ws_size, exec, s| unsafe {
-            crate::ffi::aclnn::aclnnMatmul(ws, ws_size, exec, s)
-        },
-        stream,
-        "aclnnMatmul",
-    )
-    .map_err(|e| Error::Other(format!("gemm_matmul: {e}")))
-}
-
-/// `aclnnFusedMatmul` core: `out = a @ b + bias` with optional activation.
-///
-/// `bias` is None → NULL pointer (no bias). `fused_op` selects activation
-/// (empty string = none). `x3` (extra operand for some activations) is NULL.
-fn gemm_fused(
-    ctx: &AscendNewContext,
-    a: &Tensor,
-    b: &Tensor,
-    bias: Option<&Tensor>,
-    fused_op: &str,
-    out: &mut Tensor,
-) -> Result<()> {
-    let stream = ctx.raw_stream();
-    let dtype = a.dtype();
-
-    let acl_a = crate::acl_tensor::AclTensor::from_device(device_ptr(a)?, a.shape(), dtype);
-    let acl_b = crate::acl_tensor::AclTensor::from_device(device_ptr(b)?, b.shape(), dtype);
-    let acl_out = crate::acl_tensor::AclTensor::from_device(device_ptr(out)?, out.shape(), dtype);
-    let acl_bias = bias.map(|t| {
-        crate::acl_tensor::AclTensor::from_device(device_ptr(t).unwrap_or(0), t.shape(), dtype)
-    });
-    let fused_op_c = std::ffi::CString::new(fused_op).map_err(|_| Error::Other("fused_op contains NUL".into()))?;
-
-    crate::acl_tensor::run_op(
-        |ws, exec| unsafe {
-            crate::ffi::aclnn::aclnnFusedMatmulGetWorkspaceSize(
-                acl_a.raw(),
-                acl_b.raw(),
-                acl_bias.as_ref().map_or(std::ptr::null(), |t| t.raw()),
-                std::ptr::null(), // x3 (extra operand, NULL for none/gelu)
-                fused_op_c.as_ptr(),
-                0, // cube_math_type: 0 = default
-                acl_out.raw(),
-                ws,
-                exec,
-            )
-        },
-        |ws, ws_size, exec, s| unsafe {
-            crate::ffi::aclnn::aclnnFusedMatmul(ws, ws_size, exec, s)
-        },
-        stream,
-        "aclnnFusedMatmul",
-    )
-    .map_err(|e| Error::Other(format!("gemm_fused: {e}")))
 }

@@ -53,26 +53,6 @@ impl<'a> PointwiseArgs<'a> {
 
 // ── Implementation ────────────────────────────────────────────────────
 
-/// Bias + GELU. The opt-in 910B kernel keeps the baseline's two BF16 round
-/// points; otherwise this falls back to the ACLNN Add + Gelu path.
-pub fn bias_gelu(
-    ctx: &AscendNewContext,
-    input: &Tensor,
-    bias: &Tensor,
-    out: &mut Tensor,
-) -> Result<()> {
-    #[cfg(feature = "910b-fusions")]
-    if super::fusions_910b::experiment_flag("v_bias_gelu")
-        && super::fusions_910b::supports_bias_gelu(ctx, input, bias, out)
-    {
-        return super::fusions_910b::enqueue_bias_gelu(ctx, input, bias, out);
-    }
-    let mut args = PointwiseArgs::new(PointwiseSemantic::BiasActivation, input, out);
-    args.bias = Some(bias);
-    args.activation = PointwiseActivation::Gelu;
-    pointwise(ctx, args)
-}
-
 pub fn pointwise(ctx: &AscendNewContext, args: PointwiseArgs<'_>) -> Result<()> {
     match args.semantic {
         PointwiseSemantic::Geglu => pointwise_geglu(ctx, args),
@@ -127,6 +107,14 @@ fn pointwise_geglu(ctx: &AscendNewContext, args: PointwiseArgs<'_>) -> Result<()
 
 /// BiasActivation: out = activation(input + bias)
 fn pointwise_bias_activation(ctx: &AscendNewContext, args: PointwiseArgs<'_>) -> Result<()> {
+    #[cfg(feature = "action-qkv-rope-910b")]
+    if args.activation == PointwiseActivation::Gelu {
+        if let Some(bias) = args.bias {
+            if try_vision_bias_gelu_910b(ctx, args.input, bias, args.out)? {
+                return Ok(());
+            }
+        }
+    }
     let stream = ctx.raw_stream();
     let dtype = args.input.dtype();
     let shape = args.input.shape().clone();
@@ -236,6 +224,68 @@ fn pointwise_bias_activation(ctx: &AscendNewContext, args: PointwiseArgs<'_>) ->
             }
         }
     }
+}
+
+#[cfg(feature = "action-qkv-rope-910b")]
+fn try_vision_bias_gelu_910b(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    bias: &Tensor,
+    out: &Tensor,
+) -> Result<bool> {
+    use crate::{acl_tensor, ffi::acl};
+    use apxinf_core::Device;
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn aclrtlaunch_apxinf_vision_bias_gelu_910b(
+            blocks: u32,
+            stream: acl::aclrtStream,
+            input: *mut c_void,
+            bias: *mut c_void,
+            out: *mut c_void,
+        ) -> u32;
+    }
+
+    if input.shape().dims() != [768, 4304]
+        || out.shape() != input.shape()
+        || bias.shape().dims() != [4304]
+        || [input, bias, out]
+            .iter()
+            .any(|tensor| tensor.dtype() != DType::BF16 || tensor.device() != Device::Npu(ctx.device_id()))
+        || !super::supports_910b4_1_kernels()
+    {
+        return Ok(false);
+    }
+
+    let input_ptr = device_ptr(input)?;
+    let bias_ptr = device_ptr(bias)?;
+    let out_ptr = device_ptr(out)?;
+    let out_end = out_ptr + out.size_in_bytes();
+    let overlaps_out = |ptr, bytes| ptr < out_end && out_ptr < ptr + bytes;
+    if [input_ptr, bias_ptr, out_ptr].iter().any(|ptr| *ptr == 0 || ptr % 32 != 0)
+        || overlaps_out(input_ptr, input.size_in_bytes())
+        || overlaps_out(bias_ptr, bias.size_in_bytes())
+    {
+        return Ok(false);
+    }
+
+    let stream = ctx.raw_stream();
+    let status = unsafe {
+        aclrtlaunch_apxinf_vision_bias_gelu_910b(
+            40,
+            stream,
+            input_ptr as *mut c_void,
+            bias_ptr as *mut c_void,
+            out_ptr as *mut c_void,
+        )
+    };
+    acl::check(status as i32, "BF16 vision bias GELU").map_err(Error::Other)?;
+    if !acl_tensor::is_in_session() {
+        let status = unsafe { acl::aclrtSynchronizeStream(stream) };
+        acl::check(status, "synchronize BF16 vision bias GELU").map_err(Error::Other)?;
+    }
+    Ok(true)
 }
 
 /// EulerUpdate: out = state + dt * velocity
