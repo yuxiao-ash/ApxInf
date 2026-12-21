@@ -1,35 +1,18 @@
 pub(crate) mod flow;
 
-#[cfg(all(feature = "ascend-runtime", not(feature = "ascend-950-bf16")))]
 mod blocks;
-#[cfg(all(feature = "ascend-runtime", not(feature = "ascend-950-bf16")))]
 pub(super) use blocks::PatchEmbedding;
 
-#[cfg(all(
-    feature = "ascend-runtime",
-    not(feature = "ascend-950-bf16")
-))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 mod model;
-#[cfg(all(
-    feature = "ascend-runtime",
-    not(feature = "ascend-950-bf16")
-))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 use crate::ascend_walloss::backend::AttentionVisibility;
-#[cfg(all(
-    feature = "ascend-runtime",
-    not(feature = "ascend-950-bf16")
-))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 use apxinf_core::Tensor;
-#[cfg(all(
-    feature = "ascend-runtime",
-    not(feature = "ascend-950-bf16")
-))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 pub(super) use model::{NanoModel, PreparedForward};
 
-#[cfg(all(
-    feature = "ascend-runtime",
-    not(feature = "ascend-950-bf16")
-))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 pub(in crate::ascend_walloss) struct Inputs {
     pub patches: Tensor,
     pub image_spans: Vec<(usize, usize)>,

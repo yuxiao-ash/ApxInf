@@ -5,11 +5,12 @@ mod accelerator;
     feature = "ascend-runtime",
     not(any(
         feature = "ascend-910b-bf16",
+        feature = "ascend-910b-bf16-cann",
         feature = "ascend-910b-selective-int8",
         feature = "ascend-950-bf16"
     ))
 ))]
-compile_error!("Select one of ascend-910b-bf16, ascend-910b-selective-int8 or ascend-950-bf16");
+compile_error!("Select one of ascend-910b-bf16-cann, ascend-910b-bf16, ascend-910b-selective-int8 or ascend-950-bf16");
 
 #[cfg(any(
     feature = "ascend-910b-bf16",
@@ -17,7 +18,7 @@ compile_error!("Select one of ascend-910b-bf16, ascend-910b-selective-int8 or as
     feature = "ascend-950-bf16"
 ))]
 pub mod ascend_pi05;
-#[cfg(feature = "ascend-runtime")]
+#[cfg(any(feature = "ascend-910b-bf16-cann", feature = "ascend-950-bf16"))]
 pub mod ascend_walloss;
 pub mod auto;
 pub mod builtin;

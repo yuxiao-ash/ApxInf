@@ -63,6 +63,7 @@ musa-mttx = ["musa", "apxinf-musa/mttx"]
 ascend-runtime = ["dep:apxinf-ascend"]
 ascend-910b-selective-int8 = ["ascend-runtime", "apxinf-ascend/910b-selective-int8"]
 ascend-910b-bf16 = ["ascend-runtime", "apxinf-ascend/910b-bf16"]
+ascend-910b-bf16-cann = ["ascend-runtime", "apxinf-ascend/910b-bf16-cann"]
 ascend-950-bf16 = ["ascend-runtime", "apxinf-ascend/950-bf16"]
 
 [[example]]

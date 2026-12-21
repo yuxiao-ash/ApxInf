@@ -89,7 +89,9 @@ checkpoint, input files, Euler schedule, warmups and sample count.
 
 ## WALL-OSS-1.0-Nano BF16 bring-up
 
-The standard 910 provider exposes `apxinf_model::ascend_walloss::NanoBf16Runner`.
+Build `apxinf-model` with `ascend-910b-bf16-cann` for the standard 910
+`apxinf_model::ascend_walloss::NanoBf16Runner`. This profile links CANN
+without building the packed BF16 or Selective INT8 native kernels.
 The caller supplies the checkpoint's action shape and canonical packed-patch
 requests. The policy adapter owns image resize, prompt tokenization and pose
 conversion. The runner returns an owned FP32 normalized action chunk.

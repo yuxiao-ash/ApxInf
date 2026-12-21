@@ -33,7 +33,7 @@ impl PatchEmbedding {
     }
 }
 
-#[cfg(not(feature = "ascend-950-bf16"))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 pub(super) fn vision(
     math: &super::math::Math<'_>,
     cfg: &crate::ascend_walloss::CheckpointGeometry,

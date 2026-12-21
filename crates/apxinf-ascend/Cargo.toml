@@ -8,6 +8,7 @@ license = "Apache-2.0"
 910b-selective-int8 = []
 950-bf16 = []
 910b-bf16 = []
+910b-bf16-cann = []
 
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }

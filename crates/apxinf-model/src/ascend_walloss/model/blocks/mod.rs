@@ -1,18 +1,18 @@
 //! Private Nano blocks over the standard 910 operators and the shared patch projection.
 
-#[cfg(not(feature = "ascend-950-bf16"))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 mod action;
-#[cfg(not(feature = "ascend-950-bf16"))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 mod math;
-#[cfg(not(feature = "ascend-950-bf16"))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 mod prefill;
 mod vision;
 
 pub(in crate::ascend_walloss) use vision::PatchEmbedding;
 
-#[cfg(not(feature = "ascend-950-bf16"))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 mod bf16_cann;
-#[cfg(not(feature = "ascend-950-bf16"))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 use super::Inputs;
-#[cfg(not(feature = "ascend-950-bf16"))]
+#[cfg(feature = "ascend-910b-bf16-cann")]
 pub(super) use bf16_cann::PreparedBlocks;

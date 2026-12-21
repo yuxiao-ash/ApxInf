@@ -6,6 +6,7 @@
 #![cfg(any(
     feature = "910b-selective-int8",
     feature = "910b-bf16",
+    feature = "910b-bf16-cann",
     feature = "950-bf16"
 ))]
 

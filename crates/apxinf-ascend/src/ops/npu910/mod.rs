@@ -17,8 +17,10 @@ pub(crate) mod fusions;
 #[cfg(feature = "910b-selective-int8")]
 pub use fusions::{
     prefer_geglu_dynamic_quant, prefer_language_kv_direct, prefer_qkv_bias_fusion,
-    prefer_vision_fc1_addmm, prefer_vision_ffn_fusion, try_action_down_gate, try_action_euler,
-    try_action_input_norm, try_vision_qkv_cube,
+    prefer_vision_fc1_addmm, prefer_vision_ffn_fusion, try_action_attention_output,
+    try_action_down_gate, try_action_down_gate_with_scratch, try_action_euler, try_action_input_norm,
+    try_overlap_qkv, try_vision_attention, try_vision_out_cube, try_vision_qkv_cube, ActionDownScratch,
+    VisionAttentionScratch,
 };
 pub mod norm;
 pub mod pointwise;
@@ -210,7 +212,7 @@ pub use attention::{
 #[cfg(feature = "910b-selective-int8")]
 pub use attention::{
     init_padded_small_mqa_cache, padded_small_mqa, padded_small_mqa_rows,
-    padded_small_mqa_with_packed_value, padded_small_mqa_with_scratch, try_pack_padded_small_mqa_value,
+    padded_small_mqa_with_packed_value, padded_small_mqa_with_schedule, padded_small_mqa_with_scratch, try_pack_padded_small_mqa_value,
 };
 #[cfg(feature = "910b-bf16")]
 pub use attention::{attention, AttentionArgs, AttentionMask, AttentionPolicy};
@@ -225,7 +227,8 @@ pub use gemm::{
 #[cfg(feature = "910b-selective-int8")]
 pub use gemm::{
     allocate_geglu_projection_staging, geglu_dynamic_quant, try_gemm_bias_nz,
-    try_vision_ffn_padded, try_vision_gelu_dynamic_quant, try_w8a8_geglu_dynamic_quant,
+    try_vision_ffn_padded, try_vision_ffn_padded_with_scratch, try_vision_gelu_dynamic_quant,
+    try_w8a8_geglu_dynamic_quant, VisionFfnScratch,
 };
 #[cfg(feature = "910b-selective-int8")]
 pub use norm::{try_add_rms_dynamic_quant, try_add_rounded_rms_norm, AddRmsDynamicQuantOutput};
@@ -253,7 +256,7 @@ pub use rope::{rope, RopeArgs, RopeSemantic};
 #[cfg(feature = "910b-selective-int8")]
 pub use rope::{
     rope_with_nz_action_value, rope_with_packed_action_value, rope_with_packed_prefix_value,
-    try_allocate_rope_packed_prefix_value,
+    supports_rope_packed_prefix_value, try_allocate_rope_packed_prefix_value,
 };
 pub use shape_ops::{transpose, cast, cat, expand, sub, div, clamp};
 
