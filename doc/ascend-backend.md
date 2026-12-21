@@ -86,3 +86,26 @@ On the target host, load the CANN environment and build
 The [PI0.5 benchmark](pi05-ascend-910b.md) describes the host-request timing
 boundary. Compare each variant against its own reference using the same
 checkpoint, input files, Euler schedule, warmups and sample count.
+
+## WALL-OSS-1.0-Nano BF16 bring-up
+
+The standard 910 provider exposes `apxinf_model::ascend_walloss::NanoBf16Runner`.
+The caller supplies the checkpoint's action shape and canonical packed-patch
+requests. The policy adapter owns image resize, prompt tokenization and pose
+conversion. The runner returns an owned FP32 normalized action chunk.
+
+`prepare` builds an eager plan. `prepare_graph` warms up and captures the same
+vision → prefill → action forward as an Ascend Runtime Instance (RI) graph.
+Both plans allocate one fixed BF16 TND K/V pair per full-attention layer
+outside the execution session. Prefill writes the prompt area once per request.
+Each denoise step overwrites only the action rows and attention reads the same
+combined K/V allocation. The runner owns the input and cache bindings,
+recurrence scratch, strict-capacity arena, captured output and graph lifetime.
+
+`run_request` validates and replaces the contents of the existing device
+bindings before submission, including masks and rotary tables. Patch shape,
+token capacity, image placeholder spans and RTC prefix length must match the
+prepared profile. Different values for those profile fields require a new
+plan. The runner reports capture and capacity errors to the caller. This
+canonical validation entry point is independent of `AutoModel`. Hardware
+acceptance requires eager parity with XInfer and changed-input graph parity.

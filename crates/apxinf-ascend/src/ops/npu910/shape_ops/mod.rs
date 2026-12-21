@@ -7,3 +7,6 @@ mod standard;
 pub use packed_bf16::*;
 #[cfg(not(feature = "910b-bf16"))]
 pub use standard::*;
+
+mod slice;
+pub use slice::slice;

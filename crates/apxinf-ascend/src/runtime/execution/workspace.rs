@@ -39,6 +39,14 @@ impl ExecutionSession {
         self.pool.capacity()
     }
 
+    /// Allocate an arena that reports capacity exhaustion instead of issuing
+    /// device allocations from a forward or graph capture.
+    pub fn with_strict_capacity(capacity_bytes: usize, device: usize) -> Result<Self> {
+        let pool = WorkspacePool::new(capacity_bytes, device as i32)
+            .map_err(|e| apxinf_core::Error::Other(format!("workspace pool alloc: {e}")))?;
+        Ok(Self { pool: Rc::new(pool.require_capacity()) })
+    }
+
     /// Current workspace pool usage in bytes.
     pub fn used(&self) -> usize {
         self.pool.used()

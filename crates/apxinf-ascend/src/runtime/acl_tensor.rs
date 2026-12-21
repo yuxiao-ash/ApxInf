@@ -46,9 +46,17 @@ impl AclTensor {
     ///
     /// Strides are computed as row-major (C-contiguous). Format is ND.
     pub fn from_device(ptr: usize, shape: &Shape, dtype: DType) -> Self {
+        Self::from_device_acl_dtype(ptr, shape, acl_dtype(dtype))
+    }
+
+    /// Describe an ND array of one-byte booleans (0 or 1).
+    pub fn from_device_bool(ptr: usize, shape: &Shape) -> Self {
+        Self::from_device_acl_dtype(ptr, shape, aclnn::aclDataType::ACL_BOOL)
+    }
+
+    fn from_device_acl_dtype(ptr: usize, shape: &Shape, acl_dt: aclnn::aclDataType) -> Self {
         let dims: Vec<i64> = shape.dims().iter().map(|&d| d as i64).collect();
         let strides: Vec<i64> = shape.strides().iter().map(|&s| s as i64).collect();
-        let acl_dt = acl_dtype(dtype);
 
         let raw = unsafe {
             aclnn::aclCreateTensor(
@@ -366,6 +374,7 @@ pub struct WorkspacePool {
     capacity: usize,
     arena: apxinf_core::storage::GpuStorageHandle,
     offset: Cell<usize>,
+    strict: bool,
     device_id: i32,
     /// Individually `aclrtMalloc`'d buffers that overflowed the pool. The
     /// bool is `pinned`:
@@ -388,6 +397,7 @@ impl WorkspacePool {
                 capacity: 0,
                 arena: unsafe { apxinf_core::storage::GpuStorageHandle::from_raw_parts(0, 0, None) },
                 offset: Cell::new(0),
+                strict: false,
                 device_id,
                 overflow: RefCell::new(Vec::new()),
             });
@@ -426,9 +436,15 @@ impl WorkspacePool {
             }
             .to_storage_handle(),
             offset: Cell::new(0),
+            strict: false,
             device_id,
             overflow: RefCell::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn require_capacity(mut self) -> Self {
+        self.strict = true;
+        self
     }
 
     /// Bump-allocate `bytes` from the pool, 256-byte aligned.
@@ -447,6 +463,12 @@ impl WorkspacePool {
             let ptr = unsafe { (self.base as *mut u8).add(aligned_start) } as *mut c_void;
             Ok((ptr, false))
         } else {
+            if self.strict {
+                return Err(format!(
+                    "workspace capacity exceeded: {bytes} bytes at {aligned_start}, capacity {}",
+                    self.capacity
+                ));
+            }
             let ptr = alloc_workspace(bytes)?;
             Ok((ptr, true))
         }
@@ -817,9 +839,14 @@ where
 
     // Allocate workspace: from pool if in session, else individual malloc.
     let pool_ptr = ACTIVE_WORKSPACE_POOL.with(|p| p.get());
+    let mut strict_offset = None;
     let (workspace, workspace_owned) = if workspace_size > 0 {
         if !pool_ptr.is_null() {
-            unsafe { (*pool_ptr).alloc(workspace_size) }?
+            let pool = unsafe { &*pool_ptr };
+            if pool.strict {
+                strict_offset = Some(pool.offset.get());
+            }
+            pool.alloc(workspace_size)?
         } else {
             let ptr = alloc_workspace(workspace_size)?;
             (ptr, true)
@@ -844,7 +871,12 @@ where
     if workspace_owned {
         free_workspace(workspace);
     } else if !pool_ptr.is_null() && workspace_size > 0 {
-        unsafe { (*pool_ptr).rewind(workspace_size) };
+        let pool = unsafe { &*pool_ptr };
+        if let Some(offset) = strict_offset {
+            pool.offset.set(offset);
+        } else {
+            pool.rewind(workspace_size);
+        }
     }
 
     // Synchronize ONLY in bare eager mode (no active session).

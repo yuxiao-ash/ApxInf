@@ -8,7 +8,11 @@ use crate::runtime::execution::context::AscendNewContext;
 
 /// Allocate a persistent `[total_rows, cols]` cache, zero-initialize it,
 /// then copy `prefix` (`[prefix_rows, cols]`) into the first rows.
-pub fn reserve_prefix(ctx: &AscendNewContext, prefix: &Tensor, total_rows: usize) -> Result<Tensor> {
+pub fn reserve_prefix(
+    ctx: &AscendNewContext,
+    prefix: &Tensor,
+    total_rows: usize,
+) -> Result<Tensor> {
     let dtype = prefix.dtype();
     let prefix_dims = prefix.shape().dims();
     let cols = prefix_dims[prefix_dims.len() - 1];
@@ -55,7 +59,8 @@ pub fn concat_rows(ctx: &AscendNewContext, first: &Tensor, second: &Tensor) -> R
     if second_dims[second_dims.len() - 1] != cols {
         return Err(Error::Other(format!(
             "concat_rows: column mismatch {} vs {}",
-            cols, second_dims[second_dims.len() - 1]
+            cols,
+            second_dims[second_dims.len() - 1]
         )));
     }
     if second.dtype() != dtype {
@@ -100,4 +105,70 @@ pub fn concat_rows(ctx: &AscendNewContext, first: &Tensor, second: &Tensor) -> R
     }
 
     Ok(out)
+}
+
+/// Write contiguous TND rows into a preallocated TND cache on the bound stream.
+pub fn write_rows(
+    ctx: &AscendNewContext,
+    cache: &mut Tensor,
+    start: usize,
+    source: &Tensor,
+) -> Result<()> {
+    let &[capacity, heads, width] = cache.shape().dims() else {
+        return Err(Error::Contract("KV cache requires TND layout"));
+    };
+    let &[rows, source_heads, source_width] = source.shape().dims() else {
+        return Err(Error::Contract("KV rows require TND layout"));
+    };
+    if [rows, heads, width].contains(&0)
+        || [heads, width] != [source_heads, source_width]
+        || cache.dtype() != source.dtype()
+        || start.checked_add(rows).is_none_or(|end| end > capacity)
+    {
+        return Err(Error::Contract("incompatible KV cache rows"));
+    }
+    let invalid_storage = || Error::Contract("invalid KV cache device storage");
+    let device = Device::Npu(ctx.device_id());
+    let range = |tensor: &Tensor| {
+        let Storage::Gpu {
+            handle,
+            device: storage_device,
+        } = tensor.storage()
+        else {
+            return Err(invalid_storage());
+        };
+        let bytes = tensor
+            .shape()
+            .dims()
+            .iter()
+            .try_fold(tensor.dtype().size_in_bytes(), |n, dim| n.checked_mul(*dim))
+            .ok_or_else(invalid_storage)?;
+        if tensor.device() != device
+            || *storage_device != device
+            || handle.ptr() == 0
+            || handle.len() < bytes
+        {
+            return Err(invalid_storage());
+        }
+        let end = handle
+            .ptr()
+            .checked_add(bytes)
+            .ok_or_else(invalid_storage)?;
+        Ok(handle.ptr()..end)
+    };
+    let dst = range(cache)?;
+    let src = range(source)?;
+    let row_bytes = dst.len() / capacity;
+    let write_start = dst.start + start * row_bytes;
+    let write_end = write_start + src.len();
+    if write_start < src.end && src.start < write_end {
+        return Err(Error::Contract("KV cache write overlaps source"));
+    }
+    super::aclnn_d2d_copy(
+        write_start,
+        src.start,
+        source.numel(),
+        source.dtype(),
+        ctx.raw_stream(),
+    )
 }

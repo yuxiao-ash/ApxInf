@@ -698,6 +698,60 @@ extern "C" {
     ) -> aclnnStatus;
 }
 
+extern "C" {
+    pub fn aclnnExpGetWorkspaceSize(
+        input: *const aclTensor,
+        out: *mut aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+
+    pub fn aclnnExp(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: aclrtStream,
+    ) -> aclnnStatus;
+}
+
+extern "C" {
+    pub fn aclnnSigmoidGetWorkspaceSize(
+        input: *const aclTensor, out: *mut aclTensor,
+        workspace_size: *mut u64, executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnSigmoid(
+        workspace: *mut c_void, workspace_size: u64,
+        executor: *mut aclOpExecutor, stream: aclrtStream,
+    ) -> aclnnStatus;
+
+    pub fn aclnnLogGetWorkspaceSize(
+        input: *const aclTensor, out: *mut aclTensor,
+        workspace_size: *mut u64, executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnLog(
+        workspace: *mut c_void, workspace_size: u64,
+        executor: *mut aclOpExecutor, stream: aclrtStream,
+    ) -> aclnnStatus;
+
+    pub fn aclnnAbsGetWorkspaceSize(
+        input: *const aclTensor, out: *mut aclTensor,
+        workspace_size: *mut u64, executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnAbs(
+        workspace: *mut c_void, workspace_size: u64,
+        executor: *mut aclOpExecutor, stream: aclrtStream,
+    ) -> aclnnStatus;
+
+    pub fn aclnnRsqrtGetWorkspaceSize(
+        input: *const aclTensor, out: *mut aclTensor,
+        workspace_size: *mut u64, executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnRsqrt(
+        workspace: *mut c_void, workspace_size: u64,
+        executor: *mut aclOpExecutor, stream: aclrtStream,
+    ) -> aclnnStatus;
+}
+
 // ---- Operator: aclnnSoftmax ----
 // Softmax along a dimension. P3: independent softmax ( ?FAS ?.
 
@@ -1053,7 +1107,25 @@ extern "C" {
         stream: aclrtStream,
     ) -> aclnnStatus;
 
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    pub fn aclnnAddmmGetWorkspaceSize(
+        bias: *const aclTensor,
+        a: *const aclTensor,
+        b: *const aclTensor,
+        beta: *const aclScalar,
+        alpha: *const aclScalar,
+        out: *mut aclTensor,
+        cube_math_type: i8,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnAddmm(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: aclrtStream,
+    ) -> aclnnStatus;
+
+    #[cfg(any(feature = "910b-fusions", feature = "950-fusions"))]
     pub fn aclnnAddmmWeightNzGetWorkspaceSize(
         bias: *const aclTensor,
         a: *const aclTensor,
@@ -1065,7 +1137,7 @@ extern "C" {
         ws: *mut u64,
         exec: *mut *mut aclOpExecutor,
     ) -> aclnnStatus;
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-fusions", feature = "950-fusions"))]
     pub fn aclnnAddmmWeightNz(
         ws: *mut c_void,
         size: u64,

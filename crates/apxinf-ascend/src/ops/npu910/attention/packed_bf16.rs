@@ -6,6 +6,8 @@
 //!
 //! Key requirement: softmaxMaxOut/softmaxSumOut must be [batch, heads, seq, 8] FP32.
 
+use super::AttentionVisibility;
+
 use apxinf_core::{DType, Error, Result, Shape, Storage, Tensor};
 
 use crate::runtime::execution::context::AscendNewContext;
@@ -79,6 +81,24 @@ impl<'a> AttentionArgs<'a> {
 /// - softmaxSumOut: [batch, heads, seq, 8] FP32
 /// - softmaxOutOut: same shape as Q (optional, can be NULL)
 pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> {
+    attention_impl(ctx, args, None)
+}
+
+/// BF16 attention with explicit per-query visibility shared across heads.
+pub fn masked_attention(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    visibility: &AttentionVisibility,
+) -> Result<()> {
+    visibility.validate_attention(ctx, &args)?;
+    attention_impl(ctx, args, Some(visibility))
+}
+
+fn attention_impl(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    visibility: Option<&AttentionVisibility>,
+) -> Result<()> {
     let stream = ctx.raw_stream();
     let dtype = args.query.dtype();
 
@@ -100,6 +120,9 @@ pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> 
             "attention: unexpected K rank {}, dims={:?}", kv_dims.len(), kv_dims
         ))),
     };
+
+    let window = if visibility.is_some() { seq_len.max(kv_dims[1]) } else { seq_len };
+    let mask = visibility.map(AttentionVisibility::native_descriptor).transpose()?;
 
     let scale_value = if args.scale > 0.0 {
         args.scale as f64
@@ -145,12 +168,12 @@ pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> 
                 std::ptr::null(), // realShift
                 std::ptr::null(), // dropMask
                 std::ptr::null(), // paddingMask
-                std::ptr::null(), // attenMask
+                mask.as_ref().map_or(std::ptr::null(), |mask| mask.raw().cast_const()), // attenMask
                 std::ptr::null(), // prefix
                 scale_value,
                 1.0,              // keepProb
-                seq_len as i64,   // preTokens
-                seq_len as i64,   // nextTokens
+                window as i64,    // preTokens
+                window as i64,    // nextTokens
                 n_heads as i64,   // headNum
                 layout.as_ptr(),  // inputLayout
                 0,                // innerPrecise

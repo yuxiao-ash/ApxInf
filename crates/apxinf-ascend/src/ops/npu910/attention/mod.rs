@@ -10,3 +10,6 @@ pub use standard::*;
 
 #[cfg(feature = "910b-selective-int8")]
 pub(super) mod native;
+
+mod visibility;
+pub use visibility::AttentionVisibility;

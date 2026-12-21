@@ -14,3 +14,4 @@ apxinf-core = { path = "../apxinf-core" }
 apxinf-cpu = { path = "../apxinf-cpu" }
 half = { version = "2", features = ["bytemuck"] }
 bytemuck = "1"
+libc = "0.2"

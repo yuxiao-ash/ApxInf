@@ -970,6 +970,13 @@ mod int8_tests {
     }
 }
 
+/// Project BF16 activations with a BF16 bias in the accumulator epilogue.
+/// This requires a provider that adds bias before BF16 writeback.
+pub fn gemm_bias_before_rounding(ctx: &AscendNewContext, mut args: GemmBiasArgs<'_>) -> Result<()> {
+    args.gemm.policy.impl_preference = GemmImpl::AclnnFusedMatmul;
+    gemm_bias(ctx, args)
+}
+
 pub fn gemm_bias(ctx: &AscendNewContext, args: GemmBiasArgs<'_>) -> Result<()> {
     match args.gemm.policy.impl_preference {
         GemmImpl::AclnnMatmul => {

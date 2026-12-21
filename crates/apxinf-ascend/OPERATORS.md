@@ -149,3 +149,52 @@ writes. Set `APXINF_910B_SMALL_MQA_PACKED_VALUE=0` to use ND for
 PV. Callers with exactly 1001 storage rows use the compact matrix
 multiplies and pad-aware softmax.
 Set `APXINF_910B_SMALL_MQA=0` to select FlashAttentionScore for this geometry.
+
+## Ascend 950 gated delta recurrence
+
+`l3::ops::linear_attention::GatedDeltaRule` is available with
+`950-fusions`. It resolves CANN's `aclnnChunkGatedDeltaRule` during
+preparation and returns an unsupported-operator error if either symbol
+is missing. The admitted layout is one fixed-length sequence with
+16 key heads, 16 value heads and width 128. Query and key are L2-normalized
+before submission. Query, key, value and result are BF16 TND. Beta is BF16
+and log-decay is FP32, with both shaped `[tokens, 16]`.
+
+Preparation uploads the fixed length and allocates separate zero initial
+state and final-state scratch. Submit all uses on the bound context's
+stream. Warm the real call under its execution session before capture.
+Keep the profile, session and bound tensors alive through queued work
+and graph replay. This interface covers the recurrence. Causal convolution,
+gate computation and the output normalization are separate operations.
+
+## Ascend 950 explicit attention visibility
+
+`l3::ops::attention::masked_attention` consumes contiguous BF16 BSND query,
+key and value. Query and key lengths can differ. The query head count is a
+multiple of the key/value head count. `AttentionVisibility` uploads a
+`[batch, 1, query, key]` visibility matrix with at least one visible key per
+query. CANN mask encoding is internal. Update the fixed mask buffer between
+synchronized requests to preserve the captured address. A single mask is
+shared across query heads.
+
+`l3::ops::gemm::gemm_bias_before_rounding` selects the 950 fused provider for
+a projection whose bias must be applied before the BF16 writeback.
+
+### Ascend 910 recurrence baseline
+
+The 910 provider exposes the same `GatedDeltaRule` operand shapes as the
+950 provider. It uses a device-side sequential recurrence built from ACLNN
+operators with FP32 scratch and BF16 input/output. Callers supply normalized
+Q/K and log decay. The initial state is a private zero tensor. This baseline
+needs on-device validation and has no measured performance claim. The 910
+standard provider also exposes typed masked attention and uses ND `aclnnAddmm`
+for its bias-before-rounding projection.
+
+
+### Fixed TND KV row writes on the standard 910 provider
+
+`ops::cache::write_rows` writes a contiguous sequence into a caller-owned
+TND device tensor at a declared row offset. The source and destination have
+the same dtype and head geometry, and the target interval may not overlap
+the source. The operator uses stream-ordered ACLNN InplaceCopy for both
+prompt writes and action updates.

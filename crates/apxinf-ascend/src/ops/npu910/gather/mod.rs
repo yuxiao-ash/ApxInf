@@ -342,3 +342,29 @@ fn device_ptr(tensor: &Tensor) -> Result<usize> {
         ))),
     }
 }
+
+/// Unscaled embedding lookup. Indices are a device I32 vector.
+pub fn lookup(ctx: &AscendNewContext, table: &Tensor, ids: &Tensor, out: &mut Tensor) -> Result<()> {
+    let &[_, width] = table.shape().dims() else {
+        return Err(Error::Contract("embedding table must be a matrix"));
+    };
+    let &[rows] = ids.shape().dims() else {
+        return Err(Error::Contract("embedding indices must be a vector"));
+    };
+    if ids.dtype() != DType::I32 || table.dtype() != out.dtype() || out.shape().dims() != [rows, width]
+        || [table, ids, &*out].iter().any(|t| t.device() != Device::Npu(ctx.device_id()))
+    {
+        return Err(Error::Contract("invalid embedding bindings"));
+    }
+    let stream = ctx.raw_stream();
+    let table = crate::runtime::acl_tensor::AclTensor::from_device(device_ptr(table)?, table.shape(), table.dtype());
+    let ids = crate::runtime::acl_tensor::AclTensor::from_device(device_ptr(ids)?, ids.shape(), ids.dtype());
+    let out = crate::runtime::acl_tensor::AclTensor::from_device(device_ptr(out)?, out.shape(), out.dtype());
+    use crate::runtime::{acl_tensor::run_op, ffi::aclnn};
+    run_op(
+        |ws, exec| unsafe { aclnn::aclnnEmbeddingGetWorkspaceSize(table.raw(), ids.raw(), out.raw(), ws, exec) },
+        |ws, bytes, exec, stream| unsafe { aclnn::aclnnEmbedding(ws, bytes, exec, stream) },
+        stream,
+        "aclnnEmbedding (unscaled)",
+    ).map_err(Error::Other)
+}

@@ -1495,6 +1495,41 @@ mod int8_tests {
     }
 }
 
+/// Apply bias in the accumulator before the BF16 writeback.
+pub fn gemm_bias_before_rounding(ctx: &AscendNewContext, args: GemmBiasArgs<'_>) -> Result<()> {
+    use crate::runtime::acl_tensor::{run_op, AclScalar, AclTensor};
+    use crate::runtime::ffi::aclnn::{aclnnAddmm, aclnnAddmmGetWorkspaceSize};
+
+    let GemmBiasArgs { gemm, bias } = args;
+    validate_bindings(ctx, &[gemm.a, gemm.b, bias], &[gemm.out])?;
+    let stream = ctx.raw_stream();
+    let nd = |tensor: &Tensor| -> Result<AclTensor> {
+        let dims = tensor.shape().dims().iter().map(|&d| d as i64).collect::<Vec<_>>();
+        Ok(AclTensor::from_device_with_storage(
+            device_ptr(tensor)?,
+            tensor.shape(),
+            tensor.dtype(),
+            &dims,
+        ))
+    };
+    let a = nd(gemm.a)?;
+    let b = nd(gemm.b)?;
+    let bias = nd(bias)?;
+    let out = nd(gemm.out)?;
+    let unit = AclScalar::f32(1.0);
+    run_op(
+        |ws, exec| unsafe {
+            aclnnAddmmGetWorkspaceSize(
+                bias.raw(), a.raw(), b.raw(), unit.raw(), unit.raw(), out.raw(), 0, ws, exec,
+            )
+        },
+        |ws, size, exec, stream| unsafe { aclnnAddmm(ws, size, exec, stream) },
+        stream,
+        "aclnnAddmm",
+    )
+    .map_err(Error::Other)
+}
+
 pub fn gemm_bias(ctx: &AscendNewContext, args: GemmBiasArgs<'_>) -> Result<()> {
     match args.gemm.policy.impl_preference {
         GemmImpl::AclnnMatmul => {
