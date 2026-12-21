@@ -153,7 +153,7 @@ Set `APXINF_910B_SMALL_MQA=0` to select FlashAttentionScore for this geometry.
 ## Ascend 950 gated delta recurrence
 
 `l3::ops::linear_attention::GatedDeltaRule` is available with
-`950-fusions`. It resolves CANN's `aclnnChunkGatedDeltaRule` during
+`950-bf16`. It resolves CANN's `aclnnChunkGatedDeltaRule` during
 preparation and returns an unsupported-operator error if either symbol
 is missing. The admitted layout is one fixed-length sequence with
 16 key heads, 16 value heads and width 128. Query and key are L2-normalized

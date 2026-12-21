@@ -3,18 +3,18 @@
 //! Each function mirrors `apxinf_cuda_new::ops::*` and is called by
 //! PI0.5's hardware-agnostic `blocks/bf16.rs`.
 
-#[cfg(feature = "action-qkv-rope-910b")]
+#[cfg(feature = "910b-bf16")]
 mod bf16_support;
-#[cfg(feature = "action-qkv-rope-910b")]
+#[cfg(feature = "910b-bf16")]
 use bf16_support::supports_910b4_1_kernels;
 pub mod attention;
 pub mod cache;
 pub mod gather;
 pub mod gemm;
 pub mod linear_attention;
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub(crate) mod fusions;
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub use fusions::{
     prefer_geglu_dynamic_quant, prefer_language_kv_direct, prefer_qkv_bias_fusion,
     prefer_vision_fc1_addmm, prefer_vision_ffn_fusion, try_action_down_gate, try_action_euler,
@@ -28,11 +28,11 @@ pub mod shape_ops;
 // Re-export session helpers
 pub use crate::runtime::execution::workspace::{with_session, prepare_with_session, ExecutionSession};
 
-/// Process-stable experimental switch inside the opt-in `910b-fusions` build.
+/// Process-stable experimental switch inside the opt-in `910b-selective-int8` build.
 ///
 /// `APXINF_910B_NONGEMM=1` arms the non-GEMM candidates; each candidate can
 /// still be disabled with its own `APXINF_910B_*` variable set to "0".
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub fn experiment_flag(name: &str) -> bool {
     fusions::experiment_flag(name)
 }
@@ -203,33 +203,33 @@ pub fn aclnn_split_with_size(
 }
 
 // Re-export all op functions and their arg types
-#[cfg(not(feature = "action-qkv-rope-910b"))]
+#[cfg(not(feature = "910b-bf16"))]
 pub use attention::{
     attention, attention_with_stats, AttentionArgs, AttentionMask, AttentionPolicy, FlashAttentionStats,
 };
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub use attention::{
     init_padded_small_mqa_cache, padded_small_mqa, padded_small_mqa_rows,
     padded_small_mqa_with_packed_value, padded_small_mqa_with_scratch, try_pack_padded_small_mqa_value,
 };
-#[cfg(feature = "action-qkv-rope-910b")]
+#[cfg(feature = "910b-bf16")]
 pub use attention::{attention, AttentionArgs, AttentionMask, AttentionPolicy};
 pub use cache::{concat_rows, reserve_prefix};
 pub use gather::{gather, GatherArgs, GatherPatchGeometry, GatherSemantic};
-#[cfg(not(feature = "action-qkv-rope-910b"))]
+#[cfg(not(feature = "910b-bf16"))]
 pub use gemm::{
     gemm, gemm_bias, gemm_geglu, gemm_geglu_with_scratch, GemmArgs, GemmBiasArgs, GemmGegluArgs,
     GemmPolicy, GemmImpl,
     GemmQuantization, WeightVersion, dynamic_quantize,
 };
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub use gemm::{
     allocate_geglu_projection_staging, geglu_dynamic_quant, try_gemm_bias_nz,
     try_vision_ffn_padded, try_vision_gelu_dynamic_quant, try_w8a8_geglu_dynamic_quant,
 };
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub use norm::{try_add_rms_dynamic_quant, try_add_rounded_rms_norm, AddRmsDynamicQuantOutput};
-#[cfg(not(feature = "action-qkv-rope-910b"))]
+#[cfg(not(feature = "910b-bf16"))]
 pub use norm::{
     ada_gate_residual, ada_gate_residual_rms_norm, adaptive_rms_norm,
     add_layer_norm, bias_residual, bias_residual_layer_norm, bias_residual_rms_norm,
@@ -238,19 +238,19 @@ pub use norm::{
     AddLayerNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs, BiasResidualRmsNormArgs,
     BiasThenResidualArgs, LayerNormArgs, RmsNormArgs,
 };
-#[cfg(feature = "action-qkv-rope-910b")]
+#[cfg(feature = "910b-bf16")]
 pub use gemm::{gemm, gemm_geglu, GemmArgs, GemmGegluArgs, GemmPolicy, GemmQuantization, WeightVersion};
-#[cfg(feature = "action-qkv-rope-910b")]
+#[cfg(feature = "910b-bf16")]
 pub use norm::{ada_gate_residual, ada_gate_residual_rms_norm, adaptive_rms_norm,
     bias_residual, bias_residual_layer_norm, bias_residual_rms_norm, bias_then_residual,
     layer_norm, rms_norm, AdaGateResidualArgs, AdaGateResidualRmsNormArgs,
     AdaptiveRmsNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs,
     BiasResidualRmsNormArgs, BiasThenResidualArgs, LayerNormArgs, RmsNormArgs};
-#[cfg(not(feature = "action-qkv-rope-910b"))]
+#[cfg(not(feature = "910b-bf16"))]
 pub use pointwise::bias_gelu;
 pub use pointwise::{pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
 pub use rope::{rope, RopeArgs, RopeSemantic};
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub use rope::{
     rope_with_nz_action_value, rope_with_packed_action_value, rope_with_packed_prefix_value,
     try_allocate_rope_packed_prefix_value,

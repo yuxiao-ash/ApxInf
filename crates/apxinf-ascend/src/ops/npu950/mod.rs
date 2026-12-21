@@ -8,7 +8,7 @@ pub mod cache;
 pub mod gather;
 pub mod gemm;
 pub mod linear_attention;
-#[cfg(feature = "950-fusions")]
+#[cfg(feature = "950-bf16")]
 pub(crate) mod fusions;
 pub mod norm;
 pub mod pointwise;
@@ -18,11 +18,11 @@ pub mod shape_ops;
 // Re-export session helpers
 pub use crate::runtime::execution::workspace::{with_session, prepare_with_session, ExecutionSession};
 
-/// Process-stable experimental switch inside the opt-in `910b-fusions` build.
+/// Process-stable experimental switch inside the opt-in `910b-selective-int8` build.
 ///
 /// `APXINF_950_NONGEMM=1` arms the non-GEMM candidates; each candidate can
 /// still be disabled with its own `APXINF_950_*` variable set to "0".
-#[cfg(feature = "950-fusions")]
+#[cfg(feature = "950-bf16")]
 pub fn experiment_flag(name: &str) -> bool {
     fusions::experiment_flag(name)
 }

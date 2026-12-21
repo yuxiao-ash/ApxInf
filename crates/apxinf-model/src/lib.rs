@@ -17,7 +17,7 @@ compile_error!("Select one of ascend-910b-bf16, ascend-910b-selective-int8 or as
     feature = "ascend-950-bf16"
 ))]
 pub mod ascend_pi05;
-#[cfg(feature = "ascend")]
+#[cfg(feature = "ascend-runtime")]
 pub mod ascend_walloss;
 pub mod auto;
 pub mod builtin;

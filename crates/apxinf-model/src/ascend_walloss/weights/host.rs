@@ -40,8 +40,8 @@ impl CheckpointWeights {
     }
 
     #[cfg(all(
-        feature = "ascend",
-        not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+        feature = "ascend-runtime",
+        not(feature = "ascend-950-bf16")
     ))]
     pub(in super::super) fn tensors(&self) -> impl Iterator<Item = (&str, &Tensor)> {
         self.weights
@@ -50,8 +50,8 @@ impl CheckpointWeights {
     }
 
     #[cfg(all(
-        feature = "ascend",
-        not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+        feature = "ascend-runtime",
+        not(feature = "ascend-950-bf16")
     ))]
     pub(in super::super) fn into_preparation_assets(
         mut self,

@@ -12,11 +12,11 @@ use apxinf_core::{DType, Error, Result, Shape, Storage, Tensor};
 
 use crate::runtime::execution::context::AscendNewContext;
 
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 const SMALL_MQA_LIVE_KEYS: usize = 1001;
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 const SMALL_MQA_PADDED_KEYS: usize = 1024;
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub(in crate::ops::npu910) const SMALL_MQA_PACKED_VALUE_SHAPE: [usize; 4] = [16, 64, 16, 16];
 
 // ── Args structs ──────────────────────────────────────────────────────
@@ -163,7 +163,7 @@ fn attention_impl(
         AttentionMask::Causal => 2i64,
     };
 
-    #[cfg(feature = "910b-fusions")]
+    #[cfg(feature = "910b-selective-int8")]
     if visibility.is_none()
         && stats.is_none()
         && q_dims == [1, 50, 8, 256]
@@ -258,7 +258,7 @@ fn attention_impl(
 }
 
 /// Storage rows for the 910B4 padded short-query MQA path.
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub fn padded_small_mqa_rows(query: &[usize], live_keys: usize, kv_heads: usize) -> Option<usize> {
     (query == [50, 8, 256]
         && live_keys == SMALL_MQA_LIVE_KEYS
@@ -268,7 +268,7 @@ pub fn padded_small_mqa_rows(query: &[usize], live_keys: usize, kv_heads: usize)
 }
 
 /// Zero the padding in two physical [1024,256] BF16 KV buffers.
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub fn init_padded_small_mqa_cache(
     ctx: &AscendNewContext,
     key: &mut Tensor,
@@ -286,7 +286,7 @@ pub fn init_padded_small_mqa_cache(
 
 /// Pack the 951 BF16 prefix rows into the padded MQA PV operand and zero
 /// the remaining rows. Action RoPE replaces rows 951 through 1000 per step.
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub fn try_pack_padded_small_mqa_value(
     ctx: &AscendNewContext,
     value: &Tensor,
@@ -306,7 +306,7 @@ pub fn try_pack_padded_small_mqa_value(
 }
 
 /// Run unmasked, scaled BF16 MQA with initialized padding in the physical KV buffers.
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub fn padded_small_mqa(
     ctx: &AscendNewContext,
     args: AttentionArgs<'_>,
@@ -317,7 +317,7 @@ pub fn padded_small_mqa(
 
 /// Run padded MQA with optional caller-owned BF16 [400,1024] score storage.
 /// The storage can be reused after PV on the same stream.
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub fn padded_small_mqa_with_scratch(
     ctx: &AscendNewContext,
     args: AttentionArgs<'_>,
@@ -329,7 +329,7 @@ pub fn padded_small_mqa_with_scratch(
 
 /// Run padded MQA, optionally taking the value rows from the BF16 NZ cache
 /// initialized by `try_pack_padded_small_mqa_value` and updated by action RoPE.
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 pub fn padded_small_mqa_with_packed_value(
     ctx: &AscendNewContext,
     args: AttentionArgs<'_>,
@@ -359,7 +359,7 @@ pub fn padded_small_mqa_with_packed_value(
 
 // All eight query heads share one key/value head. Flattening S and H
 // gives independent query rows in the original BSND output order.
-#[cfg(feature = "910b-fusions")]
+#[cfg(feature = "910b-selective-int8")]
 fn small_mqa(
     ctx: &AscendNewContext,
     args: AttentionArgs<'_>,

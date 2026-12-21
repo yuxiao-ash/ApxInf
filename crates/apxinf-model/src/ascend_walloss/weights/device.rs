@@ -35,10 +35,10 @@ impl PatchWeights {
     }
 }
 
-#[cfg(not(feature = "ascend-950-fusions"))]
+#[cfg(not(feature = "ascend-950-bf16"))]
 pub(in super::super) struct DeviceWeights(std::collections::HashMap<String, Tensor>);
 
-#[cfg(not(feature = "ascend-950-fusions"))]
+#[cfg(not(feature = "ascend-950-bf16"))]
 impl DeviceWeights {
     pub fn load(ctx: &Context, checkpoint: &CheckpointWeights) -> Result<Self> {
         let mut tensors = std::collections::HashMap::new();

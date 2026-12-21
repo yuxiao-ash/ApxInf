@@ -1,34 +1,34 @@
 pub(crate) mod flow;
 
-#[cfg(all(feature = "ascend", not(feature = "ascend-910b-bf16")))]
+#[cfg(all(feature = "ascend-runtime", not(feature = "ascend-950-bf16")))]
 mod blocks;
-#[cfg(all(feature = "ascend", not(feature = "ascend-910b-bf16")))]
+#[cfg(all(feature = "ascend-runtime", not(feature = "ascend-950-bf16")))]
 pub(super) use blocks::PatchEmbedding;
 
 #[cfg(all(
-    feature = "ascend",
-    not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+    feature = "ascend-runtime",
+    not(feature = "ascend-950-bf16")
 ))]
 mod model;
 #[cfg(all(
-    feature = "ascend",
-    not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+    feature = "ascend-runtime",
+    not(feature = "ascend-950-bf16")
 ))]
 use crate::ascend_walloss::backend::AttentionVisibility;
 #[cfg(all(
-    feature = "ascend",
-    not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+    feature = "ascend-runtime",
+    not(feature = "ascend-950-bf16")
 ))]
 use apxinf_core::Tensor;
 #[cfg(all(
-    feature = "ascend",
-    not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+    feature = "ascend-runtime",
+    not(feature = "ascend-950-bf16")
 ))]
 pub(super) use model::{NanoModel, PreparedForward};
 
 #[cfg(all(
-    feature = "ascend",
-    not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+    feature = "ascend-runtime",
+    not(feature = "ascend-950-bf16")
 ))]
 pub(in crate::ascend_walloss) struct Inputs {
     pub patches: Tensor,
