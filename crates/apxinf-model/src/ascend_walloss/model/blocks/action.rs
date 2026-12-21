@@ -1,11 +1,11 @@
 use apxinf_core::{DType, Result, Tensor};
 
-use super::super::{backend::ops::pointwise::arithmetic::Unary, CheckpointGeometry};
 use super::{
     math::Math,
-    model::Inputs,
     prefill::{qkv, Kv},
+    Inputs,
 };
+use crate::ascend_walloss::{backend::ops::pointwise::arithmetic::Unary, CheckpointGeometry};
 
 fn condition(math: &Math<'_>, time_embedding: &Tensor) -> Result<Tensor> {
     let name = "model.action_processor";

@@ -1,15 +1,15 @@
 use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
 
 use super::super::{
-    backend::{ops, transfers::copy_cpu_to_npu, Context},
-    model::vision::patch_embedding,
-    weights::{device::PatchWeights, CheckpointWeights},
+    backend::{transfers::copy_cpu_to_npu, Context},
+    model::PatchEmbedding,
+    CheckpointWeights,
 };
 
 /// Fixed-address plan used to validate the first vision projection.
 pub struct VisionPatchProjection<'ctx> {
     ctx: &'ctx Context,
-    weights: PatchWeights,
+    embedding: PatchEmbedding,
     input: Tensor,
     output: Tensor,
 }
@@ -23,8 +23,8 @@ impl<'ctx> VisionPatchProjection<'ctx> {
         if patch_rows == 0 {
             return Err(Error::Contract("Nano patch row count must be positive"));
         }
-        ops::validate_device(ctx)?;
-        let weights = PatchWeights::upload(ctx, checkpoint)?;
+        let embedding = PatchEmbedding::load(ctx, checkpoint)?;
+        let [features, width] = embedding.widths();
         let allocate = |width| {
             patch_rows
                 .checked_mul(width)
@@ -34,9 +34,9 @@ impl<'ctx> VisionPatchProjection<'ctx> {
         };
         Ok(Self {
             ctx,
-            input: allocate(weights.features)?,
-            output: allocate(weights.width)?,
-            weights,
+            input: allocate(features)?,
+            output: allocate(width)?,
+            embedding,
         })
     }
 
@@ -54,7 +54,8 @@ impl<'ctx> VisionPatchProjection<'ctx> {
 
     /// Keep this plan and its execution session alive through replay.
     pub fn enqueue(&mut self) -> Result<()> {
-        patch_embedding(self.ctx, &self.input, &self.weights, &mut self.output)
+        self.embedding
+            .enqueue(self.ctx, &self.input, &mut self.output)
     }
 
     /// The next submission can overwrite this buffer.

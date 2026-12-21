@@ -94,6 +94,13 @@ The caller supplies the checkpoint's action shape and canonical packed-patch
 requests. The policy adapter owns image resize, prompt tokenization and pose
 conversion. The runner returns an owned FP32 normalized action chunk.
 
+Nano follows the Ascend family layer boundaries. `load.rs` validates the
+checkpoint and assembles the runner. `model/blocks/` owns the canonical BF16
+composition, device KV and recurrence scratch. `model_runner/` owns input
+binding and graph lifecycle and calls the prepared model interface.
+`backend.rs` is the sole entry point into the Ascend L3 crate. The Ascend
+architecture check enforces these dependencies.
+
 `prepare` builds an eager plan. `prepare_graph` warms up and captures the same
 vision → prefill → action forward as an Ascend Runtime Instance (RI) graph.
 Both plans allocate one fixed BF16 TND K/V pair per full-attention layer

@@ -152,6 +152,42 @@ def check_pi05():
     return failures
 
 
+def check_walloss():
+    failures = []
+    family = CRATES / "apxinf-model/src/ascend_walloss"
+    for path in family.rglob("*.rs"):
+        rel = path.relative_to(family)
+        code = rust_source(path)
+        if rel == Path("backend.rs"):
+            if re.search(r"\bapxinf_ascend\s*::\s*(?!l3\b)(?:\w+|\{|\*)", code):
+                failures.append(f"{path.relative_to(ROOT)}: use only Ascend L3")
+        elif re.search(r"\bapxinf_ascend\w*\b", code):
+            failures.append(f"{path.relative_to(ROOT)}: access Ascend through backend.rs")
+        if re.search(
+            r"\b(?:crate|super)\s*::\s*(?:\{[^}]*\b)?(?:walloss|ascend_pi05|pi05)\b"
+            r"|\bunsafe\s*(?:\{|fn\b|extern\b|impl\b|trait\b)"
+            r"|#\s*\[\s*path\b|\binclude!\s*\(",
+            code,
+        ):
+            failures.append(f"{path.relative_to(ROOT)}: use safe operators and local Nano code")
+        forbidden = {
+            "model_runner": r"blocks|ops|DeviceWeights|GatedDeltaRule|GemmArgs",
+            "model": r"model_runner|NanoBf16Runner|NanoBf16Request|CapturedGraph|capture|ExecutionSession",
+            "weights": r"model_runner|NanoModel|PreparedForward|NanoBf16Runner|PreparedBlocks",
+        }.get(rel.parts[0])
+        direct_weights = rel.parts[0] == "model_runner" and re.search(
+            r"\bweights\s*::|\buse\s+[^;]*\{[^;]*\bweights\b",
+            code,
+        )
+        if direct_weights or (forbidden and re.search(rf"\b(?:{forbidden})\b", code)):
+            failures.append(f"{path.relative_to(ROOT)}: dependency bypasses the {rel.parts[0]} interface")
+        if rel.parts[:2] == ("model", "blocks"):
+            calls = re.sub(r"pub\s*\(\s*in\s+[^)]*\)", "", code)
+            if re.search(r"\b(?:NanoModel|PreparedForward)\b|\bmodel\s*::", calls):
+                failures.append(f"{path.relative_to(ROOT)}: blocks must not call the parent model")
+    return failures
+
+
 def check():
     failures = []
     for split_crate in ("apxinf-ascend-ops", "apxinf-ascend-runtime"):
@@ -212,6 +248,7 @@ def check():
                 if target in categories and target != current and target not in COMPOSITION.get(current, set()):
                     failures.append(f"{path.relative_to(ROOT)}: undeclared composition with {target}")
     failures.extend(check_pi05())
+    failures.extend(check_walloss())
     return failures
 
 

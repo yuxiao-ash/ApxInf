@@ -4,8 +4,8 @@ use apxinf_core::{DType, Device, Error, Result, Tensor};
 use half::bf16;
 
 use super::super::{
-    backend::{ops::attention::AttentionVisibility, transfers::copy_cpu_to_npu, upload, Context},
-    model::model::Inputs,
+    backend::{transfers::copy_cpu_to_npu, upload, AttentionVisibility, Context},
+    model::Inputs,
     CheckpointGeometry,
 };
 use super::ActionVisibility;

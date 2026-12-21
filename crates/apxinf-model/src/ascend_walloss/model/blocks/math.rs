@@ -1,8 +1,8 @@
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::super::{
+use crate::ascend_walloss::{
     backend::{ops, Context, GemmArgs},
-    weights::device::DeviceWeights,
+    weights::DeviceWeights,
 };
 use ops::{
     attention::{self, AttentionArgs, AttentionVisibility},
@@ -11,7 +11,7 @@ use ops::{
     shape_ops,
 };
 
-pub(in super::super) struct Math<'a> {
+pub(super) struct Math<'a> {
     pub ctx: &'a Context,
     pub weights: &'a DeviceWeights,
 }

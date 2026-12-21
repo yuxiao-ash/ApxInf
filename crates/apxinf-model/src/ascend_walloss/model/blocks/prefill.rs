@@ -1,13 +1,13 @@
 use apxinf_core::{DType, Error, Result, Tensor};
 
-use super::super::{backend::ops, CheckpointGeometry, LayerKind};
-use super::{math::Math, model::Inputs};
+use super::{math::Math, Inputs};
+use crate::ascend_walloss::{backend::ops, CheckpointGeometry, LayerKind};
 use ops::{
     linear_attention::{GatedDeltaRule, GatedDeltaRuleArgs},
     pointwise::arithmetic::Unary,
 };
 
-pub(in super::super) struct Kv {
+pub(super) struct Kv {
     pub key: Tensor,
     pub value: Tensor,
 }

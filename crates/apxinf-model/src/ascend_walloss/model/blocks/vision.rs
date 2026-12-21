@@ -1,34 +1,45 @@
 use apxinf_core::{Result, Tensor};
 
-use super::super::backend::{
+use crate::ascend_walloss::backend::{
     ops::gemm::{gemm_bias_before_rounding, GemmBiasArgs},
     Context, GemmArgs,
 };
-use super::super::weights::device::PatchWeights;
+use crate::ascend_walloss::weights::PatchWeights;
 
-/// Canonical patches have merge-group order and each row is BF16 CTHW.
-pub(in super::super) fn patch_embedding(
-    ctx: &Context,
-    patches: &Tensor,
-    weights: &PatchWeights,
-    output: &mut Tensor,
-) -> Result<()> {
-    gemm_bias_before_rounding(
-        ctx,
-        GemmBiasArgs {
-            gemm: GemmArgs::new(patches, &weights.weight, output),
-            bias: &weights.bias,
-        },
-    )
+/// Weights for the independently replayable vision patch projection.
+pub(in crate::ascend_walloss) struct PatchEmbedding(PatchWeights);
+
+impl PatchEmbedding {
+    pub fn load(
+        ctx: &Context,
+        checkpoint: &crate::ascend_walloss::CheckpointWeights,
+    ) -> Result<Self> {
+        crate::ascend_walloss::backend::ops::validate_device(ctx)?;
+        Ok(Self(PatchWeights::upload(ctx, checkpoint)?))
+    }
+
+    pub fn widths(&self) -> [usize; 2] {
+        [self.0.features, self.0.width]
+    }
+
+    pub fn enqueue(&self, ctx: &Context, patches: &Tensor, output: &mut Tensor) -> Result<()> {
+        gemm_bias_before_rounding(
+            ctx,
+            GemmBiasArgs {
+                gemm: GemmArgs::new(patches, &self.0.weight, output),
+                bias: &self.0.bias,
+            },
+        )
+    }
 }
 
 #[cfg(not(feature = "ascend-950-fusions"))]
 pub(super) fn vision(
     math: &super::math::Math<'_>,
-    cfg: &super::super::CheckpointGeometry,
-    input: &super::model::Inputs,
+    cfg: &crate::ascend_walloss::CheckpointGeometry,
+    input: &super::Inputs,
 ) -> Result<Tensor> {
-    use super::super::backend::ops::pointwise::arithmetic::Unary;
+    use crate::ascend_walloss::backend::ops::pointwise::arithmetic::Unary;
     let v = cfg.vision();
     let base = "model.visual";
     let prefix = format!("{base}.patch_embed.proj");

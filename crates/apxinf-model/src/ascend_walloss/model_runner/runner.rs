@@ -1,25 +1,18 @@
 use std::path::Path;
 
-use apxinf_ascend::l3::{capture, CapturedGraph, ExecutionSession};
 use apxinf_core::{Error, Result, Tensor};
 
 use super::super::{
-    backend::{ops::linear_attention::GatedDeltaRule, transfers::to_cpu, Context},
-    model::{
-        math::Math,
-        model::{forward, prepare_kv, Inputs},
-        prefill::Kv,
-    },
-    weights::device::DeviceWeights,
-    CheckpointGeometry, CheckpointWeights,
+    backend::{capture, transfers::to_cpu, CapturedGraph, Context, ExecutionSession},
+    load,
+    model::{NanoModel, PreparedForward},
 };
 use super::canonical::{prepare_inputs, HostInputs, NanoBf16Request};
 
 /// Native BF16 runner for the standard 910 provider. Accepts canonical
 /// requests and returns an owned host FP32 normalized action chunk.
 pub struct NanoBf16Runner {
-    weights: DeviceWeights,
-    geometry: CheckpointGeometry,
+    model: NanoModel,
     visual_positions: Tensor,
     vocabulary: usize,
     ctx: Context,
@@ -28,31 +21,23 @@ pub struct NanoBf16Runner {
 
 impl NanoBf16Runner {
     pub fn load(root: &Path, device: usize, action_shape: [usize; 2]) -> Result<Self> {
-        let checkpoint = CheckpointWeights::load(root, action_shape[1])?;
-        let geometry = checkpoint.geometry();
-        let text = geometry.text();
-        let action = geometry.action();
-        if action_shape[0] == 0
-            || action.action_hidden_size < 4
-            || action.action_hidden_size % 2 != 0
-            || action.adarms_cond_dim != action.action_hidden_size
-            || [text.linear_num_key_heads, text.linear_num_value_heads] != [16, 16]
-            || [text.linear_key_head_dim, text.linear_value_head_dim] != [128, 128]
-        {
-            return Err(Error::Contract("unsupported geometry for Nano 910 BF16"));
-        }
-        let ctx = Context::new(device)?;
-        super::super::backend::ops::validate_device(&ctx)?;
-        let weights = DeviceWeights::load(&ctx, &checkpoint)?;
-        let (geometry, visual_positions, vocabulary) = checkpoint.into_preparation_assets()?;
-        Ok(Self {
-            weights,
-            geometry,
+        load::load(root, device, action_shape)
+    }
+
+    pub(in crate::ascend_walloss) fn new(
+        model: NanoModel,
+        visual_positions: Tensor,
+        vocabulary: usize,
+        ctx: Context,
+        action_shape: [usize; 2],
+    ) -> Self {
+        Self {
+            model,
             visual_positions,
             vocabulary,
             ctx,
             action_shape,
-        })
+        }
     }
 
     pub fn prepare<'a>(
@@ -62,28 +47,14 @@ impl NanoBf16Runner {
     ) -> Result<PreparedNanoBf16<'a>> {
         let inputs = self
             .host_inputs(request)?
-            .upload(&self.ctx, &self.geometry)?;
-        let cache = prepare_kv(
-            &self.ctx,
-            &self.geometry,
-            request.token_ids.len(),
-            self.action_shape[0],
-        )?;
-        let text = self.geometry.text();
-        let recurrence = GatedDeltaRule::prepare(
-            &self.ctx,
-            request.token_ids.len(),
-            text.linear_num_key_heads,
-            text.linear_num_value_heads,
-        )?;
+            .upload(&self.ctx, self.model.geometry())?;
+        let forward = self.model.prepare(&self.ctx, inputs)?;
         let session = ExecutionSession::with_strict_capacity(workspace, self.ctx.device_id())?;
         Ok(PreparedNanoBf16 {
             captured: None,
             bindings_ready: true,
             runner: self,
-            inputs,
-            cache,
-            recurrence,
+            forward,
             session,
         })
     }
@@ -97,26 +68,14 @@ impl NanoBf16Runner {
     ) -> Result<PreparedNanoBf16<'a>> {
         let mut plan = self.prepare(sample, workspace)?;
         plan.run()?;
-        let math = Math {
-            ctx: &self.ctx,
-            weights: &self.weights,
-        };
-        let (graph, output) = capture(&self.ctx, &plan.session, || {
-            forward(
-                &math,
-                &self.geometry,
-                &plan.inputs,
-                &mut plan.recurrence,
-                &mut plan.cache,
-            )
-        })?;
+        let (graph, output) = capture(&self.ctx, &plan.session, || plan.forward.enqueue())?;
         plan.captured = Some((graph, output));
         Ok(plan)
     }
 
     fn host_inputs(&self, request: &NanoBf16Request<'_>) -> Result<HostInputs> {
         prepare_inputs(
-            &self.geometry,
+            self.model.geometry(),
             &self.visual_positions,
             self.vocabulary,
             request,
@@ -130,9 +89,7 @@ pub struct PreparedNanoBf16<'a> {
     captured: Option<(CapturedGraph, Tensor)>,
     bindings_ready: bool,
     runner: &'a NanoBf16Runner,
-    inputs: Inputs,
-    cache: Vec<Option<Kv>>,
-    recurrence: GatedDeltaRule<'a>,
+    forward: PreparedForward<'a>,
     session: ExecutionSession,
 }
 
@@ -142,9 +99,9 @@ impl PreparedNanoBf16<'_> {
     /// requires a new plan.
     pub fn run_request(&mut self, request: &NanoBf16Request<'_>) -> Result<Tensor> {
         let host = self.runner.host_inputs(request)?;
-        host.validate_profile(&self.inputs)?;
+        host.validate_profile(&self.forward.inputs)?;
         self.bindings_ready = false;
-        host.update(&self.runner.ctx, &mut self.inputs)?;
+        host.update(&self.runner.ctx, &mut self.forward.inputs)?;
         self.bindings_ready = true;
         self.run()
     }
@@ -159,19 +116,7 @@ impl PreparedNanoBf16<'_> {
         let execution = if let Some((graph, output)) = &self.captured {
             graph.replay().map(|()| output.clone())
         } else {
-            let math = Math {
-                ctx,
-                weights: &self.runner.weights,
-            };
-            self.session.run(|| {
-                forward(
-                    &math,
-                    &self.runner.geometry,
-                    &self.inputs,
-                    &mut self.recurrence,
-                    &mut self.cache,
-                )
-            })
+            self.session.run(|| self.forward.enqueue())
         };
         let synchronization = ctx.synchronize();
         let output = execution?;

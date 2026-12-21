@@ -3,6 +3,11 @@
 #[cfg(all(feature = "ascend", not(feature = "ascend-910b-bf16")))]
 mod backend;
 mod config;
+#[cfg(all(
+    feature = "ascend",
+    not(any(feature = "ascend-950-fusions", feature = "ascend-910b-bf16"))
+))]
+mod load;
 mod model;
 mod model_runner;
 mod weights;
