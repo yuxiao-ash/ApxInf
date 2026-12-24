@@ -38,6 +38,15 @@ class ModelRunner:
         """Complete noise geometry declared by the runtime, including batch if required."""
         ...
 
+    @property
+    def num_flow_steps(self) -> int | None: ...
+
+    @property
+    def flow_start_time(self) -> float | None: ...
+
+    @property
+    def denoise_solver(self) -> str | None: ...
+
     @staticmethod
     def load(
         model: str,
@@ -57,11 +66,13 @@ class ModelRunner:
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
         execution: str | None = ...,
+        *,
+        denoise_solver: str | None = ...,
     ) -> "ModelRunner":
         """Load a checkpoint through the unified ``AutoModel`` frontend.
 
         ``device`` selects a compiled backend: ``cuda:N`` (default), ``hip:N``,
-        ``musa:N``, ``metal:N`` (alias ``mlx:N``), or ``cpu``. Model support
+        ``musa:N``, ``npu:N``, ``metal:N`` (alias ``mlx:N``), or ``cpu``. Model support
         depends on the selected backend.
         ``precision`` is ``auto`` (default), ``fp8``, ``bf16``, or ``int8``.
         PI0.5 uses ``model_variant``: CUDA accepts ``auto``, ``bf16``,
@@ -75,6 +86,8 @@ class ModelRunner:
         own count), which is numerically equivalent to openpi padding + masking
         the absent views but skips their patch tokens.
         ``num_flow_steps`` and ``flow_start_time`` are PI0.5 deployment overrides.
+        On Ascend, ``denoise_solver`` overrides the configuration's solver.
+        The default is Euler, and AB2 requires at least two steps.
         ``sampling_seed`` seeds the implicit device-side noise stream.
         ``execution`` selects MUSA PI0.5's implicit preparation policy:
         ``eager``, ``prefer-graph``, or ``require-graph``. ``None`` keeps the

@@ -60,6 +60,58 @@ impl L3Policies {
     }
 }
 
+/// Velocity history belongs to one denoising traversal, including a graph
+/// recording. The first update starts with Euler.
+#[derive(Default)]
+pub struct DenoiseHistory(Option<Tensor>);
+
+impl DenoiseHistory {
+    fn update(
+        &mut self,
+        ctx: &backend::Context,
+        solver: crate::ascend_pi05::DenoiseSolver,
+        velocity: Tensor,
+        dt: f32,
+    ) -> Result<(Tensor, f32)> {
+        if solver == crate::ascend_pi05::DenoiseSolver::Euler {
+            return Ok((velocity, dt));
+        }
+        let combined = if let Some(previous) = &self.0 {
+            let current = scale_velocity(ctx, &velocity, 1.5)?;
+            let previous = scale_velocity(ctx, previous, 0.5)?;
+            let mut combined = ctx.allocate_output(velocity.shape().clone(), DType::BF16)?;
+            backend::ops::sub(ctx, &current, &previous, 1.0, &mut combined)?;
+            combined
+        } else {
+            velocity.clone()
+        };
+        self.0 = Some(velocity);
+        // Match the BF16 step size and separate BF16 velocity products used
+        // for the original 910B AB2 evaluation.
+        Ok((combined, half::bf16::from_f32(dt).to_f32()))
+    }
+}
+
+fn scale_velocity(ctx: &backend::Context, input: &Tensor, scale: f32) -> Result<Tensor> {
+    fn ptr(tensor: &Tensor) -> Result<usize> {
+        match tensor.storage() {
+            apxinf_core::Storage::Gpu { handle, .. } => Ok(handle.ptr()),
+            _ => Err(apxinf_core::Error::Other("expected device velocity".into())),
+        }
+    }
+
+    let output = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
+    backend::ops::aclnn_muls(
+        ptr(input)?,
+        ptr(&output)?,
+        input.shape(),
+        scale,
+        DType::BF16,
+        ctx.raw_stream(),
+    )?;
+    Ok(output)
+}
+
 /// Internal, statically dispatched seam.
 pub trait Blocks {
     type Prefix;

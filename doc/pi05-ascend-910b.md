@@ -36,3 +36,35 @@ action transfer. RGB-to-patch preparation runs before timing in patch-input
 mode. Check that the JSON reports `execution == "graph"` and
 `validation.correct == true`. The INT8 workflow also requires cosine
 similarity of at least 0.999 against its fixed reference.
+
+## Denoising schedule
+
+The Ascend PI0.5 loader reads `denoise_solver`, `num_inference_steps`
+(alias `num_flow_steps`) and `flow_start_time` from the checkpoint directory's
+`config.json`. Omitted fields default to Euler, 10 steps and a start time
+of 1.0. The solver setting is configuration metadata alongside
+`model.safetensors`. Passing `config_json` to Python replaces the disk JSON.
+Explicit load keywords take precedence over either JSON source.
+
+```python
+runner = apxinf_py.ModelRunner.load(
+    "pi05",
+    "checkpoint/model.safetensors",
+    device="npu:0",
+    model_variant="int8_dynamic",
+    denoise_solver="ab2",
+    num_flow_steps=6,
+    flow_start_time=1.0,
+)
+```
+
+Euler accepts one or more steps. AB2 accepts two or more and starts with an
+Euler update. Both use uniform steps from `flow_start_time` in `(0, 1]` to zero.
+The schedule is set when loading the model. The loaded runner exposes
+`denoise_solver`, `num_flow_steps` and `flow_start_time` for inspection.
+
+The same keywords work with `AutoPolicy.from_pretrained` for Ascend PI0.5.
+For in-process LIBERO evaluation use `--denoise-solver ab2 --num-flow-steps 6`.
+For one-step warm start, use `--denoise-solver euler --warm-start` to
+enable the evaluator's action cache. By default, it uses one step and
+starts at 0.5 with an equal blend of cached actions and new noise.

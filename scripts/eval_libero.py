@@ -501,6 +501,7 @@ class InProcessBackend:
             "num_views": args.num_views,
             "num_flow_steps": args.num_flow_steps,
             "flow_start_time": args.flow_start_time,
+            "denoise_solver": args.denoise_solver,
             "discrete_state": args.discrete_state,
             "seed": args.model_seed if args.model_seed is not None else args.seed,
         }
@@ -810,6 +811,11 @@ def parse_args() -> argparse.Namespace:
         help="load fewer camera views than the checkpoint declares; LIBERO uses 2",
     )
     in_process.add_argument(
+        "--denoise-solver",
+        choices=("euler", "ab2"),
+        help="override the PI0.5 solver on Ascend",
+    )
+    in_process.add_argument(
         "--num-flow-steps",
         type=int,
         default=None,
@@ -853,6 +859,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.backend == "in-process" and args.model_dir is None:
         parser.error("--backend in-process requires --model-dir")
+    if args.denoise_solver is not None and args.backend != "in-process":
+        parser.error("--denoise-solver requires --backend in-process")
     if args.norm_stats is not None:
         if args.backend == "websocket":
             parser.error(

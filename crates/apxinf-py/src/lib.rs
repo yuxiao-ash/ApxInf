@@ -45,9 +45,9 @@ use apxinf_model::tts_trait::{
     GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsExtension, TtsRequest, TtsSampling, TtsSpec,
 };
 use apxinf_model::{
-    AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ExecutionPolicy, ImageLayout,
-    LoadOptions, LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer,
-    SyntheticWeights, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    AscendPi05Overrides, AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ExecutionPolicy,
+    ImageLayout, LoadOptions, LoadedModel, ModelPrecision, Observation, Pi05Config,
+    SchemaDecisionAnswer, SyntheticWeights, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
 };
 use apxinf_tokenizer::{SentencePieceTokenizer as NativeSentencePiece, Tokenizer as NativeHf};
 
@@ -1525,7 +1525,7 @@ impl ModelRunner {
     /// tokens per step. Nothing weight-shaped depends on the count; it only sizes
     /// the prefix, so this is a load-time constant, not a per-request one.
     #[staticmethod]
-    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None))]
+    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None, *, denoise_solver=None))]
     fn load(
         model: &str,
         path: PathBuf,
@@ -1544,15 +1544,23 @@ impl ModelRunner {
         model_variant: Option<String>,
         weight_layout_budget_bytes: Option<usize>,
         execution: Option<&str>,
+        denoise_solver: Option<&str>,
     ) -> PyResult<Self> {
         let device = parse_device(device)?;
-        // Only explicit PI0.5 overrides bypass AutoModel's config loading.
+        let ascend_pi05 = matches!(device, Device::Npu(_))
+            && matches!(model, "pi05" | "pi05-cuda" | "pi05-hip" | "pi05-musa");
+        if denoise_solver.is_some() && !ascend_pi05 {
+            return Err(PyValueError::new_err(
+                "denoise_solver is supported by PI0.5 on Ascend",
+            ));
+        }
+        // Ascend resolves overrides with its own checkpoint parser.
         let needs_pi05_config = config_json.is_some()
             || action_horizon.is_some()
             || num_views.is_some()
             || num_flow_steps.is_some()
             || flow_start_time.is_some();
-        let config = if needs_pi05_config {
+        let config = if needs_pi05_config && !ascend_pi05 {
             let mut config = match config_json {
                 Some(raw) => Pi05Config::from_json_str(raw).map_err(runtime_err)?,
                 None => load_config(&path)?,
@@ -1593,6 +1601,17 @@ impl ModelRunner {
             autotune,
             num_views,
             config,
+            ascend_pi05: if ascend_pi05 {
+                AscendPi05Overrides {
+                    config_json: config_json.map(str::to_owned),
+                    action_horizon,
+                    num_flow_steps,
+                    flow_start_time,
+                    denoise_solver: denoise_solver.map(str::to_owned),
+                }
+            } else {
+                AscendPi05Overrides::default()
+            },
             execution_policy: execution.map(parse_execution_policy).transpose()?,
             ..LoadOptions::default()
         };
@@ -2409,6 +2428,36 @@ impl ModelRunner {
     #[getter]
     fn model_variant(&self) -> PyResult<Option<&'static str>> {
         Ok(self.model.vla().map_err(runtime_err)?.model_variant())
+    }
+
+    #[getter]
+    fn num_flow_steps(&self) -> PyResult<Option<usize>> {
+        Ok(self
+            .model
+            .vla()
+            .map_err(runtime_err)?
+            .denoise_schedule()
+            .map(|schedule| schedule.0))
+    }
+
+    #[getter]
+    fn flow_start_time(&self) -> PyResult<Option<f32>> {
+        Ok(self
+            .model
+            .vla()
+            .map_err(runtime_err)?
+            .denoise_schedule()
+            .map(|schedule| schedule.1))
+    }
+
+    #[getter]
+    fn denoise_solver(&self) -> PyResult<Option<&'static str>> {
+        Ok(self
+            .model
+            .vla()
+            .map_err(runtime_err)?
+            .denoise_schedule()
+            .map(|schedule| schedule.2))
     }
 
     /// Complete supplied-noise shape; it may differ from the action readout.

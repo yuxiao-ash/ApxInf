@@ -71,7 +71,7 @@ pub mod video;
 pub mod vla;
 mod walloss;
 
-pub use auto::{AutoModel, LoadOptions, LoadedModel, ModelPrecision, SyntheticWeights};
+pub use auto::{AscendPi05Overrides, AutoModel, LoadOptions, LoadedModel, ModelPrecision, SyntheticWeights};
 pub use builtin::register_builtin_models;
 pub use d3::{
     D3Config, D3DecisionConfig, D3PackageConfig, D3TextConfig, D3VisionConfig,

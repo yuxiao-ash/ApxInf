@@ -12,11 +12,11 @@ pub(crate) fn load(
     path: &Path,
     device: Device,
     options: &LoadOptions,
-    config: Option<Pi05Config>,
 ) -> Result<LoadedModel> {
     let Device::Npu(device_id) = device else {
         return Err(Error::Other("PI0.5 Ascend requires Device::Npu".into()));
     };
+    let config = resolve_config(path, options)?;
     let context = Arc::new(backend::Context::new(device_id)?);
     backend::ops::validate_device(&context)?;
     Ok(LoadedModel::Vla(Box::new(load_model_runner(
@@ -24,19 +24,50 @@ pub(crate) fn load(
     )?)))
 }
 
-pub(super) fn load_model_runner(
+fn resolve_config(path: &Path, options: &LoadOptions) -> Result<Pi05Config> {
+    let overrides = &options.ascend_pi05;
+    let config_path = artifact_root(path).join("config.json");
+    let mut config = match overrides.config_json.as_deref() {
+        Some(raw) => Pi05Config::parse_json(raw)?,
+        None if config_path.is_file() => {
+            let raw = std::fs::read_to_string(&config_path)
+                .map_err(|err| Error::Other(format!("read {}: {err}", config_path.display())))?;
+            Pi05Config::parse_json(&raw)?
+        }
+        None => Pi05Config::default(),
+    };
+    if let Some(horizon) = overrides.action_horizon {
+        config.action_horizon = horizon;
+    }
+    if let Some(views) = options.num_views {
+        if views == 0 || views > config.num_views {
+            return Err(Error::Other(format!(
+                "PI0.5 num_views={views} must be in 1..={}",
+                config.num_views
+            )));
+        }
+        config.num_views = views;
+    }
+    if let Some(steps) = overrides.num_flow_steps {
+        config.num_flow_steps = steps;
+    }
+    if let Some(start_time) = overrides.flow_start_time {
+        config.flow_start_time = start_time;
+    }
+    if let Some(solver) = overrides.denoise_solver.as_deref() {
+        config.denoise_solver = solver.parse()?;
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+fn load_model_runner(
     path: &Path,
     backend: Arc<backend::Context>,
     options: &LoadOptions,
-    config: Option<Pi05Config>,
+    config: Pi05Config,
 ) -> Result<Pi05ModelRunner> {
-    let root = artifact_root(path);
-    let config_path = root.join("config.json");
-    let config = Arc::new(match config {
-        Some(config) => config,
-        None if config_path.is_file() => Pi05Config::from_json_file(&config_path)?,
-        None => Pi05Config::default(),
-    });
+    let config = Arc::new(config);
     if options.precision != ModelPrecision::Auto {
         return Err(Error::Other(
             "PI0.5 uses model_variant instead of precision".into(),
@@ -125,5 +156,54 @@ fn artifact_root(path: &Path) -> &Path {
         path
     } else {
         path.parent().unwrap_or_else(|| Path::new("."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ascend_pi05::DenoiseSolver, AscendPi05Overrides};
+
+    #[test]
+    fn explicit_overrides_take_precedence_over_ascend_config_json() {
+        let options = LoadOptions {
+            num_views: Some(2),
+            ascend_pi05: AscendPi05Overrides {
+                config_json: Some(
+                    r#"{"num_views":3,"chunk_size":50,"num_inference_steps":1,"flow_start_time":1.0,"denoise_solver":"ab2"}"#
+                        .into(),
+                ),
+                action_horizon: Some(30),
+                num_flow_steps: Some(7),
+                flow_start_time: Some(0.75),
+                ..AscendPi05Overrides::default()
+            },
+            ..LoadOptions::default()
+        };
+        let cfg = resolve_config(Path::new("model.safetensors"), &options).unwrap();
+        assert_eq!(cfg.num_views, 2);
+        assert_eq!(cfg.action_horizon, 30);
+        assert_eq!(cfg.num_flow_steps, 7);
+        assert_eq!(cfg.flow_start_time, 0.75);
+        assert_eq!(cfg.denoise_solver, DenoiseSolver::Ab2);
+    }
+
+    #[test]
+    fn final_solver_override_controls_minimum_step_count() {
+        let mut options = LoadOptions {
+            ascend_pi05: AscendPi05Overrides {
+                config_json: Some(r#"{"num_flow_steps":1,"denoise_solver":"ab2"}"#.into()),
+                ..AscendPi05Overrides::default()
+            },
+            ..LoadOptions::default()
+        };
+        let path = Path::new("model.safetensors");
+        let err = resolve_config(path, &options).unwrap_err();
+        assert!(err.to_string().contains("at least two flow steps"));
+
+        options.ascend_pi05.denoise_solver = Some("euler".into());
+        let cfg = resolve_config(path, &options).unwrap();
+        assert_eq!(cfg.num_flow_steps, 1);
+        assert_eq!(cfg.denoise_solver, DenoiseSolver::Euler);
     }
 }

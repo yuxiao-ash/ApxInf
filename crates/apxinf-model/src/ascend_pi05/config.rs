@@ -55,6 +55,37 @@ impl Pi05PerformanceProfile {
     };
 }
 
+/// Fixed-step integrator for the PI0.5 action flow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DenoiseSolver {
+    #[default]
+    Euler,
+    Ab2,
+}
+
+impl DenoiseSolver {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Euler => "euler",
+            Self::Ab2 => "ab2",
+        }
+    }
+}
+
+impl std::str::FromStr for DenoiseSolver {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "euler" => Ok(Self::Euler),
+            "ab2" => Ok(Self::Ab2),
+            _ => Err(Error::Other(format!(
+                "PI0.5 denoise_solver must be euler or ab2, got {value:?}"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pi05Config {
     pub action_dim: usize,
@@ -62,6 +93,7 @@ pub struct Pi05Config {
     pub max_token_len: usize,
     pub num_flow_steps: usize,
     pub flow_start_time: f32,
+    pub denoise_solver: DenoiseSolver,
     pub num_views: usize,
     pub image_size: usize,
     pub patch_size: usize,
@@ -89,6 +121,7 @@ impl Default for Pi05Config {
             max_token_len: 200,
             num_flow_steps: 10,
             flow_start_time: 1.0,
+            denoise_solver: DenoiseSolver::Euler,
             num_views: 3,
             image_size: 224,
             patch_size: 14,
@@ -141,6 +174,12 @@ impl Pi05Config {
     /// Architecture constants deliberately retain the validated π0.5 values
     /// when older checkpoints omit them.
     pub fn from_json_str(raw: &str) -> Result<Self> {
+        let cfg = Self::parse_json(raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(super) fn parse_json(raw: &str) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| Error::Other(format!("pi05 config json: {e}")))?;
         let mut cfg = Self::default();
@@ -158,6 +197,12 @@ impl Pi05Config {
             cfg.num_flow_steps,
         );
         cfg.flow_start_time = f32_field(&v, "flow_start_time", cfg.flow_start_time);
+        if let Some(solver) = v.get("denoise_solver") {
+            cfg.denoise_solver = solver
+                .as_str()
+                .ok_or_else(|| Error::Other("PI0.5 denoise_solver must be a string".into()))?
+                .parse()?;
+        }
         cfg.num_views = resolve_num_views(&v, cfg.num_views);
         cfg.discrete_state_input = v
             .get("discrete_state_input")
@@ -172,7 +217,6 @@ impl Pi05Config {
             }
         }
 
-        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -448,6 +492,9 @@ impl Pi05Config {
         }
         if self.num_flow_steps == 0 {
             return Err(Error::Other("pi05 num_flow_steps must be non-zero".into()));
+        }
+        if self.denoise_solver == DenoiseSolver::Ab2 && self.num_flow_steps < 2 {
+            return Err(Error::Other("PI0.5 AB2 requires at least two flow steps".into()));
         }
         if !(self.flow_start_time.is_finite()
             && self.flow_start_time > 0.0

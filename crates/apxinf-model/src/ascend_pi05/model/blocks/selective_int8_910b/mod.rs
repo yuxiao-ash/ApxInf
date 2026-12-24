@@ -22,7 +22,7 @@ use crate::ascend_pi05::backend::{
 };
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::{L3Policies, PrepareBlocks, WorkspaceRequirements};
+use super::{DenoiseHistory, L3Policies, PrepareBlocks, WorkspaceRequirements};
 use crate::ascend_pi05::{
     Bf16DeviceActionLayer, Bf16DeviceLanguageLayer, Bf16DeviceVisionBlock, Bf16LinearWeights,
     GemmaVariantConfig,
@@ -1104,6 +1104,7 @@ pub fn action_layer_bf16(
 
 #[derive(Default)]
 pub struct ActionLayerScratch {
+    denoise_history: DenoiseHistory,
     qkv: Option<Tensor>,
     query: Option<Tensor>,
     scores: Option<Tensor>,
@@ -2058,6 +2059,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             modulation: &Bf16StepModulation,
             prefix: &Bf16PrefixKvCache,
             dt: f32,
+            history: &mut DenoiseHistory,
         ) -> Result<(Tensor, Vec<Tensor>, Option<Bf16ActionLayerInternals>)> {
             if prefix.keys.len() != self.config.action_expert.depth
                 || prefix.values.len() != self.config.action_expert.depth
@@ -2153,6 +2155,12 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 &velocity,
                 self.weights.action_out.bias.as_ref(),
                 PointwiseActivation::None,
+            )?;
+            let (velocity, dt) = history.update(
+                self.ctx(),
+                self.config.denoise_solver,
+                velocity,
+                dt,
             )?;
             let next_state = euler_update_bf16(self.ctx(), state, &velocity, None, dt)?;
             Ok((next_state, layer_outputs, first_block_internals))
@@ -2586,6 +2594,21 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 &hidden,
                 &self.weights.action_out,
             )?;
+            if self.config.denoise_solver == crate::ascend_pi05::DenoiseSolver::Ab2 {
+                let velocity = bias_activation_bf16(
+                    self.ctx(),
+                    &velocity,
+                    self.weights.action_out.bias.as_ref(),
+                    PointwiseActivation::None,
+                )?;
+                let (velocity, dt) = scratch.denoise_history.update(
+                    self.ctx(),
+                    self.config.denoise_solver,
+                    velocity,
+                    dt,
+                )?;
+                return euler_update_bf16(self.ctx(), state, &velocity, None, dt);
+            }
             euler_update_bf16(
                 self.ctx(),
                 state,

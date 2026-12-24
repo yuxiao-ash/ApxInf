@@ -567,6 +567,14 @@ impl VlaRuntime for Pi05ModelRunner {
         Some(self.model.name())
     }
 
+    fn denoise_schedule(&self) -> Option<(usize, f32, &'static str)> {
+        Some((
+            self.config.num_flow_steps,
+            self.config.flow_start_time,
+            self.config.denoise_solver.as_str(),
+        ))
+    }
+
     fn contract(&self) -> crate::VlaContract {
         crate::VlaContract {
             action_shape: [self.config.action_horizon, self.config.action_dim],

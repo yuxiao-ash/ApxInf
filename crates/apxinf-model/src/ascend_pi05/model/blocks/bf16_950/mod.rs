@@ -31,7 +31,7 @@ use crate::ascend_pi05::backend::{
 };
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::{L3Policies, PrepareBlocks, WorkspaceRequirements};
+use super::{DenoiseHistory, L3Policies, PrepareBlocks, WorkspaceRequirements};
 use crate::ascend_pi05::{
     Bf16DeviceActionLayer, Bf16DeviceLanguageLayer, Bf16DeviceVisionBlock, Bf16LinearWeights,
     GemmaVariantConfig,
@@ -1558,6 +1558,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             modulation: &Bf16StepModulation,
             prefix: &Bf16PrefixKvCache,
             dt: f32,
+            history: &mut DenoiseHistory,
         ) -> Result<(Tensor, Vec<Tensor>, Option<Bf16ActionLayerInternals>)> {
             if prefix.keys.len() != self.config.action_expert.depth
                 || prefix.values.len() != self.config.action_expert.depth
@@ -1666,6 +1667,12 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 &hidden,
                 &self.weights.action_out.weight,
                 &modulation.action_out_bias,
+            )?;
+            let (velocity, dt) = history.update(
+                self.ctx(),
+                self.config.denoise_solver,
+                velocity,
+                dt,
             )?;
             let next_state = euler_update_bf16(self.ctx(), state, &velocity, dt)?;
             Ok((next_state, layer_outputs, first_block_internals))
@@ -2304,6 +2311,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             modulation: &Bf16StepModulation,
             prefix: &Bf16PrefixKvCache,
             dt: f32,
+            history: &mut DenoiseHistory,
         ) -> Result<Tensor> {
             if prefix.keys.len() != self.config.action_expert.depth
                 || prefix.values.len() != self.config.action_expert.depth
@@ -2377,6 +2385,12 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 &self.weights.action_out.weight,
                 &modulation.action_out_bias,
             )?;
+            let (velocity, dt) = history.update(
+                self.ctx(),
+                self.config.denoise_solver,
+                velocity,
+                dt,
+            )?;
             let updated = euler_update_bf16(self.ctx(), state, &velocity, dt)?;
             Ok(updated)
         }
@@ -2389,14 +2403,16 @@ pub(in crate::ascend_pi05::model) mod backbone {
             dt: f32,
         ) -> Result<Tensor> {
             let modulation = self.prepare_step_modulation(time_embedding)?;
-            self.denoise_step_with_modulation(state, &modulation, prefix, dt)
+            self.denoise_step_with_modulation(
+                state, &modulation, prefix, dt, &mut DenoiseHistory::default(),
+            )
         }
     }
 
     impl super::super::Blocks for Bf16Blocks {
         type Prefix = Bf16PrefixKvCache;
         type StepModulation = Bf16StepModulation;
-        type ActionScratch = ();
+        type ActionScratch = DenoiseHistory;
         fn config(&self) -> &Pi05Config {
             &self.config
         }
@@ -2447,9 +2463,9 @@ pub(in crate::ascend_pi05::model) mod backbone {
             modulation: &Self::StepModulation,
             prefix: &Self::Prefix,
             dt: f32,
-            _scratch: &mut Self::ActionScratch,
+            scratch: &mut Self::ActionScratch,
         ) -> Result<Tensor> {
-            self.denoise_step_with_modulation(state, modulation, prefix, dt)
+            self.denoise_step_with_modulation(state, modulation, prefix, dt, scratch)
         }
     }
 }

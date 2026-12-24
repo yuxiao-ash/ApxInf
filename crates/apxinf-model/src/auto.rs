@@ -44,6 +44,16 @@ pub struct SyntheticWeights {
     pub seed: u64,
 }
 
+/// Load-time overrides for the Ascend PI0.5 checkpoint configuration.
+#[derive(Clone, Debug, Default)]
+pub struct AscendPi05Overrides {
+    pub config_json: Option<String>,
+    pub action_horizon: Option<usize>,
+    pub num_flow_steps: Option<usize>,
+    pub flow_start_time: Option<f32>,
+    pub denoise_solver: Option<String>,
+}
+
 /// Optional loading policy for models that have calibrated or tuned variants.
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
@@ -91,6 +101,8 @@ pub struct LoadOptions {
     pub num_views: Option<usize>,
     /// Explicit architecture config, overriding any on-disk `config.json`.
     pub config: Option<Pi05Config>,
+    /// Ascend PI0.5 deployment settings applied by the Ascend loader.
+    pub ascend_pi05: AscendPi05Overrides,
     /// When set, load deterministic random weights instead of a checkpoint.
     pub synthetic: Option<SyntheticWeights>,
     /// Uniform FP8 activation scale, replacing a calibration file (synthetic use).
@@ -607,7 +619,7 @@ impl AutoModel {
                 feature = "ascend-950-bf16"
             ))]
             if matches!(device, Device::Npu(_)) {
-                return crate::ascend_pi05::load(path, device, options, None);
+                return crate::ascend_pi05::load(path, device, options);
             }
 
             #[cfg(feature = "cuda")]

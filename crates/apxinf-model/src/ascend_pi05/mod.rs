@@ -11,7 +11,7 @@ mod config;
 mod math;
 
 pub use config::{
-    GemmaVariantConfig, ModelVariantChoice, Pi05Config, Pi05PerformanceProfile,
+    DenoiseSolver, GemmaVariantConfig, ModelVariantChoice, Pi05Config, Pi05PerformanceProfile,
 };
 pub use math::{discretize_state, euler_flow_step, pi05_prompt, sinusoidal_time_embedding};
 

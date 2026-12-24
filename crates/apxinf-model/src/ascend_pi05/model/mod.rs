@@ -287,10 +287,13 @@ impl Pi05Model<blocks::Bf16Blocks> {
 
         match modulation {
             Some(modulation) => {
+                let mut history = blocks::DenoiseHistory::default();
                 for modulation in &modulation {
                     let (next_state, action_layer_outputs, internals) = self
                         .blocks
-                        .denoise_step_with_modulation_and_dump(&state, modulation, &prefix_cache, dt)?;
+                        .denoise_step_with_modulation_and_dump(
+                            &state, modulation, &prefix_cache, dt, &mut history,
+                        )?;
                     state = next_state;
                     denoise_step_outputs.push((state.clone(), action_layer_outputs));
                     denoise_step_first_block_internals.push(internals);
